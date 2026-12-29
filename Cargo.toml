@@ -1,0 +1,34 @@
+[workspace]
+members = [
+    "crates/bq-tensor",
+    "crates/bq-formats",
+    "crates/bq-ops",
+    "crates/bq-metal",
+    "crates/bq-tokenizer",
+    "crates/bq-cache",
+    "crates/bq-cli",
+]
+default-members = ["crates/bq-cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0-dev"
+edition = "2021"
+publish = false
+
+[workspace.dependencies]
+bq-tensor = { path = "crates/bq-tensor" }
+bq-formats = { path = "crates/bq-formats" }
+bq-ops = { path = "crates/bq-ops" }
+bq-metal = { path = "crates/bq-metal" }
+bq-tokenizer = { path = "crates/bq-tokenizer" }
+bq-cache = { path = "crates/bq-cache" }
+anyhow = "1"
+clap = { version = "4.5", features = ["derive"] }
+half = { version = "2.4", default-features = false }
+memmap2 = "0.9"
+block2 = "0.6"
+libc = "0.2"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-metal = "0.3"

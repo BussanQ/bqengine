@@ -1,0 +1,10 @@
+[package]
+name = "bq-ops"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bq-tensor.workspace = true
+half.workspace = true
