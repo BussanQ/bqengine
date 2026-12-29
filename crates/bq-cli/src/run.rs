@@ -1,8 +1,8 @@
 use anyhow::{ensure, Result};
 use bq_formats::{DFlash2, Weights};
 use bq_metal::text::{
-    Activations, CacheReport, Inkling, KvFormat, Prediction, Session, Verification, VerifyRows,
-    MAX_CONTEXT,
+    Activations, CacheReport, Inkling, InklingKernels, KvFormat, Prediction, Session, Verification,
+    VerifyRows, MAX_CONTEXT,
 };
 use bq_tokenizer::Tokenizer;
 use clap::{Args, ValueEnum};
@@ -62,9 +62,12 @@ pub struct Run {
     /// KV 缓存格式，循环状态始终保持 FP32
     #[arg(long, default_value = "bf16", value_enum)]
     kv_format: Precision,
-    /// 投影输入的存储精度，累加、残差和循环状态始终为 FP32
+    /// 投影输入的存储精度，默认 FP32
     #[arg(long, default_value = "fp32", value_enum)]
     activations: Precision,
+    /// Inkling 内核。tiled 需 Apple9、Metal 4、BF16 激活与 KV，草稿投影转 AF4G64
+    #[arg(long, default_value = "auto", value_parser = ["auto", "standard", "tiled"])]
+    inkling_kernels: String,
     /// 内存中保存已处理提示词的状态上限，0 关闭
     #[arg(long, default_value_t = 0)]
     prefix_mib: usize,
@@ -166,6 +169,10 @@ pub fn run(args: Run) -> Result<()> {
     let model = Weights::open(&args.model)?;
     let tok = Tokenizer::load(model.header())?;
     let inkling = model.header().architecture.as_deref() == Some("inkling2_loop");
+    ensure!(
+        inkling || args.inkling_kernels == "auto",
+        "--inkling-kernels only applies to Inkling-2-Mini"
+    );
     let family = if inkling {
         "Inkling-2-Mini"
     } else {
@@ -211,13 +218,18 @@ pub fn run(args: Run) -> Result<()> {
         Precision::Fp32 => Activations::Fp32,
     };
     let mut session = if inkling {
-        let mut s = Inkling::load(
+        let mut s = Inkling::load_with_kernels(
             &model,
             args.max_context,
             file.as_ref(),
             kv,
             limit,
             activations,
+            match args.inkling_kernels.as_str() {
+                "tiled" => InklingKernels::Tiled,
+                "standard" => InklingKernels::Standard,
+                _ => InklingKernels::Auto,
+            },
         )?;
         s.set_sampling(args.temperature, args.seed)?;
         Engine::Inkling(Box::new(s))
@@ -256,8 +268,20 @@ pub fn run(args: Run) -> Result<()> {
     let metal_mib = used.div_ceil(1 << 20);
     let metal_plan_mib = planned.div_ceil(1 << 20);
     let mapped_expert_bytes = session.mapped_expert_bytes();
+    let layout = match &session {
+        Engine::Inkling(s) if s.uses_packed_tiles() => {
+            if draft == "off" {
+                " inkling_kernels=tiled draft_projection=off"
+            } else {
+                " inkling_kernels=tiled draft_projection=af4g64"
+            }
+        }
+        Engine::Inkling(_) if draft == "off" => " inkling_kernels=standard draft_projection=off",
+        Engine::Inkling(_) => " inkling_kernels=standard draft_projection=bf16",
+        Engine::Qwen(_) => "",
+    };
     let settings = format!(
-        "family={family} max_context={} draft={draft} verify_rows={} kv={} state=fp32 activations={} mapped_expert_bytes={mapped_expert_bytes}",
+        "family={family} max_context={} draft={draft} verify_rows={} kv={} state=fp32 activations={} mapped_expert_bytes={mapped_expert_bytes}{layout}",
         args.max_context, args.verify_rows, args.kv_format, args.activations
     );
     eprintln!(

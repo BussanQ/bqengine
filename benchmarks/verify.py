@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import subprocess as sp
 import tempfile
-from compare import CASES, configure_model, digest, inkling, inputs, require, short_prompt
+from compare import CASES, check_inkling_layout, configure_model, digest, inkling, inputs, require, short_prompt
 
 
 def generate(a, prompts, mode, cache):
@@ -34,6 +34,7 @@ def generate(a, prompts, mode, cache):
     require(settings['activations'] == a.activations and settings['kv'] == a.kv and settings['state'] == 'fp32',
             'wrong projection, KV or recurrent precision')
     require(settings['draft'] == ('off' if mode == 'off' else 'dflash2-bf16'), 'unexpected draft configuration')
+    check_inkling_layout(settings)
     require(mode == 'off' or settings['verify_rows'] == mode, 'wrong verification mode')
     results = []
     require(len(traces) == len(prompts), 'missing trace')

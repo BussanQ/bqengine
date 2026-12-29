@@ -33,3 +33,20 @@ inline void head_weights(device const uchar *w,uint block,uint tid,threadgroup f
     dst[0]=(float4(as_type<uchar4>(a))-32.f)*d;
     dst[1]=(float4(as_type<uchar4>(c))-32.f)*d;
 }
+
+// IQ4_XS vocabulary panels use the same 136 bytes per 256 weights as
+// the GGUF. A 32-row panel begins with its 32 original scale headers.
+// Each following stripe has one 32-bit code word per thread.
+constant uint HEAD_IQ4=107;
+inline void iq4_panel(device const uchar *panel,uint block,uint tid,
+                      threadgroup const char2 *pairs,threadgroup float4 *dst){
+    panel+=(block/8)*4352;
+    uint g=block%8;
+    uint2 meta=reinterpret_cast<device const uint2 *>(panel)[tid/4];
+    uint scale=((meta.y>>(4*g))&15u)|(((meta.x>>(16+2*g))&3u)<<4);
+    float d=float(as_type<half>(ushort(meta.x)))*(float(scale)-32.f);
+    uchar4 bytes=reinterpret_cast<device const uchar4 *>(panel+256)[g*128+tid];
+    char2 a=pairs[bytes.x],b=pairs[bytes.y],c=pairs[bytes.z],e=pairs[bytes.w];
+    dst[0]=float4(a.x,b.x,c.x,e.x)*d;
+    dst[1]=float4(a.y,b.y,c.y,e.y)*d;
+}

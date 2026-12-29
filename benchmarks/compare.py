@@ -261,6 +261,20 @@ def splash_settings(a, info):
                 reused_disk_tokens=info['cache']['reused_disk_tokens'], thermal=info['thermal_state'])
 
 
+def check_inkling_layout(settings):
+    """Older builds predate the layout fields. New ones report the actual dispatch path."""
+    if 'inkling_kernels' not in settings and 'draft_projection' not in settings:
+        return
+    layout = settings.get('inkling_kernels')
+    require(settings.get('family') == 'Inkling-2-Mini' and layout in ('standard', 'tiled'),
+            'unexpected Inkling kernels')
+    if layout == 'tiled':
+        require(settings['activations'] == settings['kv'] == 'bf16'
+                and int(settings.get('mapped_expert_bytes', -1)) == 0, 'invalid tiled Inkling settings')
+    projection = 'off' if settings['draft'] == 'off' else 'af4g64' if layout == 'tiled' else 'bf16'
+    require(settings.get('draft_projection') == projection, 'wrong Inkling draft projection')
+
+
 def bq_settings(a, ready, *, target_only=False):
     settings = dict(field.split('=') for field in ready.decode().split()[1:])
     require(settings['draft'] == ('off' if target_only else 'dflash2-bf16')
@@ -269,6 +283,7 @@ def bq_settings(a, ready, *, target_only=False):
     require(settings['kv'] == 'bf16' and settings['state'] == 'fp32', 'wrong BQEngine KV / state')
     if 'family' in settings or inkling(a):
         require(settings.get('family') == a.family, 'wrong BQEngine model family')
+    check_inkling_layout(settings)
     require(int(settings['max_context']) == a.context and int(settings['ple_bytes']) == (0 if inkling(a) else 32 << 20) and
             int(settings['metal_limit_bytes']) == a.memory << 20, 'wrong BQEngine context or budget')
     return settings

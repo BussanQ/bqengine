@@ -3,6 +3,7 @@
 mod checkpoint;
 mod draft;
 mod layer;
+mod selector;
 mod state;
 use super::{
     gpu::{self, Gpu, Linear, Load, Pass},
@@ -24,6 +25,20 @@ const H: usize = 2304;
 pub(super) const VOCAB: usize = 200058;
 const PADDED: usize = 201024;
 const BATCH: usize = 512;
+// One complete draft context window fits in a single prefill pass.
+pub(super) const TILE_BATCH: usize = super::DRAFT_WINDOW;
+// Largest gather and gate/up tile in kernels/inkling/splash/experts.metal.
+pub(super) const EXPERT_TILE_ROWS: usize = 48;
+
+impl Gpu {
+    pub(in crate::text) fn inkling_batch(&self) -> usize {
+        if self.inkling_tiles() {
+            TILE_BATCH
+        } else {
+            BATCH
+        }
+    }
+}
 
 pub(super) const SOURCE: &str = concat!(
     include_str!("../../../../../kernels/inkling/quant.metal"),
@@ -37,7 +52,10 @@ pub(super) const SOURCE: &str = concat!(
 pub(super) const FUNCTIONS: &[&str] = &[
     "ink_dense8",
     "ink_dense32",
+    "ink_pack_vocab",
     "ink_vocab",
+    "ink_bf8",
+    "ink_qkvg",
     "ink_tile16",
     "ink_tile17",
     "ink_tile19",
@@ -170,6 +188,19 @@ fn project_logits(p: &Pass<'_>, b: &Work, head: &Linear, n: usize, proposal: boo
     );
 }
 
+/// Select the Inkling projection and attention implementation. The tiled
+/// implementation changes rounding and packs BF16 draft projections to AF4G64.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InklingKernels {
+    /// Use tiled kernels on supported devices with BF16 activations and KV.
+    #[default]
+    Auto,
+    /// Keep the original GGUF and BF16 draft projections.
+    Standard,
+    /// Require tiled kernels. Fail instead of silently falling back.
+    Tiled,
+}
+
 pub struct Inkling<'a> {
     gpu: Gpu,
     emb: Matrix<'a>,
@@ -188,11 +219,17 @@ pub struct Inkling<'a> {
     cache: Option<bq_cache::PrefixCache>,
     cache_step: usize,
     last_prompt: Vec<u32>,
+    // Only the tiled draft selector needs confirmed IDs for suffix lookup.
+    history: Vec<u32>,
     high_water: usize,
     weights: (u64, Option<u64>),
 }
 
 impl<'a> Inkling<'a> {
+    pub fn uses_packed_tiles(&self) -> bool {
+        self.gpu.inkling_tiles()
+    }
+
     pub fn load(
         model: &'a Weights,
         capacity: usize,
@@ -200,6 +237,26 @@ impl<'a> Inkling<'a> {
         format: KvFormat,
         limit: Option<usize>,
         activations: Activations,
+    ) -> Result<Self> {
+        Self::load_with_kernels(
+            model,
+            capacity,
+            draft,
+            format,
+            limit,
+            activations,
+            InklingKernels::Auto,
+        )
+    }
+
+    pub fn load_with_kernels(
+        model: &'a Weights,
+        capacity: usize,
+        draft: Option<&DFlash2>,
+        format: KvFormat,
+        limit: Option<usize>,
+        activations: Activations,
+        kernels: InklingKernels,
     ) -> Result<Self> {
         validate(model.header())?;
         ensure!(
@@ -223,6 +280,16 @@ impl<'a> Inkling<'a> {
             "Inkling requires unified memory"
         );
         gpu.metal.allocation_limit = limit;
+        let compatible = activations == Activations::Bf16
+            && format == KvFormat::Bf16
+            && gpu.supports_inkling_tiles();
+        ensure!(
+            kernels != InklingKernels::Tiled || compatible,
+            "tiled Inkling kernels require BF16 activations and KV, macOS 26 and Apple9 GPU lane pairs"
+        );
+        if kernels != InklingKernels::Standard && compatible {
+            gpu.enable_inkling_tiles()?;
+        }
         let mut l = Load {
             gpu: &gpu,
             model,
@@ -260,6 +327,7 @@ impl<'a> Inkling<'a> {
             cache_step: 0,
             weights,
             last_prompt: Vec::new(),
+            history: Vec::new(),
             high_water: 0,
         })
     }
@@ -303,7 +371,9 @@ impl<'a> Inkling<'a> {
     ) -> Result<Vec<Prediction>> {
         let n = ids.len();
         ensure!(
-            (1..=BATCH).contains(&n) && outputs <= n.min(8) && self.pos + n <= self.capacity,
+            (1..=self.gpu.inkling_batch()).contains(&n)
+                && outputs <= n.min(8)
+                && self.pos + n <= self.capacity,
             "invalid Inkling batch"
         );
         let b = &self.work;
@@ -312,19 +382,29 @@ impl<'a> Inkling<'a> {
         let draws = self.sampling.draws(self.pos, n - outputs, outputs, paths);
         self.embed(ids)?;
         self.gpu.execute_paths(n, paths, phase, |p| {
-            p.run("ink_embed", 1, &[&b.hidden, &self.emb_norm], &[]);
+            p.ink_embed(&b.hidden, &self.emb_norm);
             let mut blocks = 0;
             for (visit, state) in self.state.visits.iter().enumerate() {
                 if visit == 6 {
                     p.run("ink_prelude", H / 32, &[&b.hidden, &b.prelude], &[]);
                 }
                 if visit == 18 || visit == 30 {
-                    p.run(
-                        "ink_reset",
-                        1,
-                        &[&b.hidden, &b.prelude, &b.bank],
-                        &[n as u32],
-                    );
+                    if p.uses_inkling_tiles() {
+                        p.dispatch(
+                            "ink_next_pass",
+                            18 * n,
+                            1,
+                            &[&b.hidden, &b.prelude, &b.bank],
+                            &[n as u32],
+                        );
+                    } else {
+                        p.run(
+                            "ink_reset",
+                            1,
+                            &[&b.hidden, &b.prelude, &b.bank],
+                            &[n as u32],
+                        );
+                    }
                     blocks = 1;
                 }
                 // DFlash2 capture IDs name the incoming partial residual at
@@ -339,14 +419,18 @@ impl<'a> Inkling<'a> {
                 blocks += u32::from(layer.boundary);
             }
             if outputs > 0 || draft.is_some() {
-                p.run("ink_store", 1, &[&b.hidden, &b.bank], &[n as u32, blocks]);
-                p.run(
-                    "ink_mix",
-                    1,
-                    &[&b.bank, &self.head_query, &b.mix],
-                    &[n as u32, 0, blocks + 1, 0],
-                );
-                p.run("ink_norm", 1, &[&b.mix, &self.head_norm, &b.norm[0]], &[]);
+                if p.uses_inkling_tiles() {
+                    layer::mix_norm(p, b, blocks, &self.head_query, [&self.head_norm; 3], 1);
+                } else {
+                    p.run("ink_store", 1, &[&b.hidden, &b.bank], &[n as u32, blocks]);
+                    p.run(
+                        "ink_mix",
+                        1,
+                        &[&b.bank, &self.head_query, &b.mix],
+                        &[n as u32, 0, blocks + 1, 0],
+                    );
+                    p.run("ink_norm", 1, &[&b.mix, &self.head_norm, &b.norm[0]], &[]);
+                }
                 if outputs > 0 {
                     project_logits(p, b, &self.head, outputs, false);
                     draws.encode(p, b);
@@ -362,7 +446,7 @@ impl<'a> Inkling<'a> {
     fn prefill(&mut self, prompt: &[u32]) -> Result<Prediction> {
         let end = self.pos + prompt.len();
         let mut last = None;
-        for chunk in prompt.chunks(BATCH) {
+        for chunk in prompt.chunks(self.gpu.inkling_batch()) {
             let remaining = end - self.pos - chunk.len();
             last = self
                 .forward(
@@ -396,6 +480,9 @@ impl<'a> Inkling<'a> {
         self.high_water = self.high_water.max(self.pos + tentative);
         let Some(draft) = self.draft.as_ref().filter(|_| remaining > 1) else {
             let step = self.forward(&[anchor], &Paths::default(), Phase::Decode, 1, true)?;
+            if !self.history.is_empty() {
+                self.history.push(anchor);
+            }
             self.pos += 1;
             return Ok(step);
         };
@@ -405,7 +492,7 @@ impl<'a> Inkling<'a> {
         self.embed(&noise[..n])?;
         self.gpu.execute(n, |p| {
             // The draft shares Inkling's normalized embedding function.
-            p.run("ink_embed", 1, &[&self.work.hidden, &self.emb_norm], &[]);
+            p.ink_embed(&self.work.hidden, &self.emb_norm);
             draft.propose(
                 p,
                 &self.work,
@@ -413,13 +500,34 @@ impl<'a> Inkling<'a> {
                 &self.head,
                 self.pos as u32,
                 anchor,
-            )
+            );
+            if p.uses_inkling_tiles() && self.sampling.temperature.is_normal() {
+                let [low, high, temp] = self.sampling.noise_params();
+                p.dispatch(
+                    "ink_tree_noise",
+                    16,
+                    n - 1,
+                    &[&self.work.top, &self.work.mix],
+                    &[low, high, temp, self.pos as u32 + 1],
+                );
+            }
         })?;
-        let tree = draft.candidates(&self.work, n - 1, anchor, mode, &stop)?;
+        let tree = if self.gpu.inkling_tiles() {
+            self.history.push(anchor);
+            let result =
+                draft.candidates(&self.work, n - 1, anchor, mode, &stop, Some(&self.history));
+            self.history.pop();
+            result?
+        } else {
+            draft.candidates(&self.work, n - 1, anchor, mode, &stop, None)?
+        };
         let paths = Paths::new(&tree.parents);
         let truth = self.forward(&tree.ids, &paths, Phase::Decode, tree.ids.len(), true)?;
         let confirmed = tree.confirmed(&truth, stop);
         self.state.commit(self.pos, &confirmed);
+        if self.gpu.inkling_tiles() {
+            self.history.extend(confirmed.iter().map(|&i| tree.ids[i]));
+        }
         self.pos += confirmed.len();
         self.stats.cycles += 1;
         self.stats.proposed += tree.ids.len() - 1;
@@ -489,17 +597,164 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn mixed_experts_keep_single_row_reductions_for_pairs_and_singletons() -> Result<()> {
-        let g = Gpu::for_model(KvFormat::Fp32, Activations::Fp32, true)?;
-        let b = Work::new(&g)?;
-        let x: Vec<f32> = (0..2 * 8 * H)
-            .map(|i| ((i * 29) % 127) as f32 / 127. - 0.5)
+    fn input(g: &Gpu, data: &[f32]) -> Result<Buffer> {
+        if g.activations == Activations::Bf16 {
+            let packed: Vec<_> = data.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+            g.metal.upload(&packed)
+        } else {
+            g.metal.upload(data)
+        }
+    }
+
+    fn weights(g: &Gpu, kind: Kind, rows: usize, cols: usize) -> Result<Linear> {
+        let mut raw: Vec<u8> = (0..kind.stride(cols)? * rows)
+            .map(|i| (i * 73 + i / 29 + i / 83) as u8)
             .collect();
-        let input = g.metal.upload(&x)?;
-        let mut ids = [0f32; 16];
+        for (j, block) in raw.chunks_exact_mut(kind.block().1).enumerate() {
+            let scale = 0x1400 + (j % 1024) as u16;
+            let off = match kind {
+                Kind::BF16 => {
+                    block[1] = 0x3b;
+                    continue;
+                }
+                Kind::Q6K => 208,
+                Kind::Q4K | Kind::Q5K => {
+                    block[2..4].copy_from_slice(&0x105au16.to_le_bytes());
+                    0
+                }
+                _ => 0,
+            };
+            block[off..off + 2].copy_from_slice(&scale.to_le_bytes());
+        }
+        g.linear(Matrix::new(&raw, kind, cols, rows)?, rows)
+    }
+
+    #[test]
+    fn packed_vocabulary_and_draft_match_unpacked_tiles() -> Result<()> {
+        // A non-multiple of 32 leaves the original IQ4_XS row layout intact.
+        let cols = 512;
+        for act in [Activations::Bf16, Activations::Fp32] {
+            let g = Gpu::for_model(KvFormat::Bf16, act, true)?;
+            let x = input(
+                &g,
+                &(0..9 * cols)
+                    .map(|i| ((i * 53 + i / 7) % 115) as f32 / 64. - 0.875)
+                    .collect::<Vec<_>>(),
+            )?;
+            for (kind, rows) in [(Kind::Iq4Xs, 96), (Kind::BF16, 544)] {
+                let w = weights(&g, kind, rows, cols)?;
+                let raw = weights(&g, kind, rows + 1, cols)?;
+                assert_eq!(w.packed_head, kind == Kind::Iq4Xs);
+                assert!(!raw.packed_head);
+                let y = g.floats(9 * (rows + 1))?;
+                let mut expected = vec![0.; 8 * (rows + 1)];
+                g.execute_paths(8, &Paths::default(), Phase::Prefill, |p| {
+                    p.rows(&raw, &x, &y, 1, 8)
+                })?;
+                gpu::get(&y, 0, &mut expected);
+                for n in [1, 3, 7, 8] {
+                    gpu::put(&y, 0, &vec![f32::NAN; (n + 1) * rows]);
+                    g.execute(n, |p| p.rows(&w, &x, &y, 1, n))?;
+                    let mut got = vec![0.; (n + 1) * rows];
+                    gpu::get(&y, 0, &mut got);
+                    assert!(got[n * rows..].iter().all(|v| v.is_nan()));
+                    for (a, b) in got[..n * rows]
+                        .chunks_exact(rows)
+                        .zip(expected.chunks_exact(rows + 1))
+                    {
+                        assert_eq!(a, &b[..rows], "{kind:?} {act:?}, width={n}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn joint_attention_matches_independent_projections_and_masks_partial_rows() -> Result<()> {
+        let g = Gpu::for_model(KvFormat::Bf16, Activations::Bf16, true)?;
+        let b = Work::new(&g)?;
+        let mut xs = Vec::new();
+        for token in 0..3 {
+            xs.push(input(
+                &g,
+                &(0..8 * H)
+                    .map(|i| ((i * 53 + i / 7 + token * 31) % 115) as f32 / 64. - 0.875)
+                    .collect::<Vec<_>>(),
+            )?);
+        }
+        let widths = [3072, 1024, 1024, 3072, 24];
+        let outputs = [&b.q, &b.k, &b.v, &b.gate, &b.sink];
+        for kinds in [
+            [Kind::Q8_0, Kind::Q6K, Kind::Q5K, Kind::Q4K, Kind::BF16],
+            [Kind::Iq3Xxs, Kind::Q8_0, Kind::Q8_0, Kind::Q5K, Kind::BF16],
+        ] {
+            let mut w = Vec::new();
+            for (kind, rows) in kinds.into_iter().zip(widths) {
+                w.push(weights(&g, kind, rows, H)?);
+            }
+            for n in [1, 5, 8] {
+                let ins = [&xs[0], &xs[1], &xs[2], &xs[0], &xs[0]];
+                g.execute(n, |p| {
+                    for i in 0..5 {
+                        p.mul(&w[i], ins[i], outputs[i])
+                    }
+                })?;
+                let expected = std::array::from_fn::<_, 5, _>(|i| {
+                    let mut v = vec![0.; n * widths[i]];
+                    gpu::get(outputs[i], 0, &mut v);
+                    gpu::put(outputs[i], 0, &vec![f32::NAN; (n + 1) * widths[i]]);
+                    v
+                });
+                g.execute(n, |p| {
+                    p.ink_attention_projections(
+                        [&w[0], &w[1], &w[2], &w[3], &w[4]],
+                        [&xs[0], &xs[1], &xs[2]],
+                        &b,
+                    )
+                })?;
+                for (i, reference) in expected.iter().enumerate() {
+                    let mut got = vec![0.; (n + 1) * widths[i]];
+                    gpu::get(outputs[i], 0, &mut got);
+                    assert!(got[reference.len()..].iter().all(|v| v.is_nan()));
+                    assert_eq!(
+                        &got[..reference.len()],
+                        reference.as_slice(),
+                        "projection {i}, n={n}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_experts_keep_single_row_reductions_across_group_sizes() -> Result<()> {
+        for act in [Activations::Bf16, Activations::Fp32] {
+            check_expert_groups(act)?;
+        }
+        Ok(())
+    }
+
+    fn check_expert_groups(act: Activations) -> Result<()> {
+        let g = Gpu::for_model(KvFormat::Fp32, act, true)?;
+        let b = Work::new(&g)?;
+        let x: Vec<f32> = (0..8 * 8 * H)
+            .map(|i| {
+                let value = ((i * 29) % 127) as f32 / 127. - 0.5;
+                match act {
+                    Activations::Fp32 => value,
+                    Activations::Bf16 => f32::from_bits(value.to_bits() & 0xffff_0000),
+                }
+            })
+            .collect();
+        let input = input(&g, &x)?;
+        let mut ids = [0f32; 64];
         for (i, id) in ids.iter_mut().enumerate() {
-            *id = f32::from_bits(if i % 3 == 0 { 1 } else { 0 });
+            // Every row has eight distinct experts. The first row's
+            // experts occur 1..=8 times, crossing a group boundary.
+            let (row, expert) = (i / 8, i % 8);
+            *id = f32::from_bits((if row <= expert { expert } else { 8 + expert }) as u32);
         }
         gpu::put(&b.ids, 0, &ids);
         for kind in [
@@ -513,7 +768,7 @@ mod tests {
             let down = matches!(kind, Kind::Q2_0 | Kind::NvFp4);
             let cols = if down { H / 2 } else { H };
             let stride = kind.stride(cols)?;
-            let mut bytes: Vec<u8> = (0..2 * stride * H)
+            let mut bytes: Vec<u8> = (0..15 * stride * H)
                 .map(|i| (i * 93 + i / 29 + 51) as u8)
                 .collect();
             if kind != Kind::NvFp4 {
@@ -521,26 +776,30 @@ mod tests {
                     block[..2].copy_from_slice(&[0, 0x24]);
                 }
             }
-            let w = g.linear(Matrix::new(&bytes, kind, cols, H * 2)?, H)?;
+            let w = g.linear(Matrix::new(&bytes, kind, cols, H * 15)?, H)?;
             let mut first = vec![0.; 8 * H];
             g.execute(1, |p| p.ink_experts(&w, &input, &b.pair, &b, down))?;
             gpu::get(&b.pair, 0, &mut first);
-            g.execute(2, |p| {
+            g.execute(8, |p| {
                 p.dispatch("route_init", 1, 1, &[&b.dispatch], &[144, 144]);
                 p.dispatch(
                     "route_group",
                     128,
                     1,
                     &[&b.ids, &b.groups, &b.dispatch],
-                    &[16, 2],
+                    &[64, p.ink_group()],
                 );
                 p.ink_experts(&w, &input, &b.pair, &b, down);
             })?;
-            let mut pair = vec![0.; 16 * H];
-            gpu::get(&b.pair, 0, &mut pair);
-            assert_eq!(first, &pair[..8 * H], "{kind:?} changed with batch width");
-            // The first and last rows use distinct inputs and both experts.
-            for slot in [0, 1, 14, 15] {
+            let mut grouped = vec![0.; 64 * H];
+            gpu::get(&b.pair, 0, &mut grouped);
+            assert_eq!(
+                first,
+                &grouped[..8 * H],
+                "{kind:?} changed with batch width"
+            );
+            // The first and last rows use distinct inputs and different experts.
+            for slot in [0, 1, 2, 3, 4, 57, 62, 63] {
                 let start = ids[slot].to_bits() as usize * H * stride;
                 let mat = Matrix::new(&bytes[start..start + stride * H], kind, cols, H)?;
                 let base = if down { slot * cols } else { slot / 8 * cols };
@@ -552,7 +811,7 @@ mod tests {
                         .zip(&x[base..base + cols])
                         .map(|(&a, &b)| a as f64 * b as f64)
                         .sum::<f64>() as f32;
-                    let got = pair[slot * H + row];
+                    let got = grouped[slot * H + row];
                     assert!(
                         (expected - got).abs() < 1e-3 + 1e-4 * expected.abs(),
                         "{kind:?} {slot}/{row}: {expected} vs {got}"

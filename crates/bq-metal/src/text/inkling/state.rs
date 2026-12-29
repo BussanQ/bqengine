@@ -1,4 +1,4 @@
-use super::{gpu, Buffer, Gpu, KvFormat, BATCH, DRAFT_RING, H, PADDED, VOCAB};
+use super::{gpu, Buffer, Gpu, KvFormat, DRAFT_RING, EXPERT_TILE_ROWS, H, PADDED, VOCAB};
 use anyhow::Result;
 
 pub(super) const CONV_RING: usize = 16;
@@ -24,7 +24,13 @@ impl State {
             let rows = if visit % 6 == 5 {
                 capacity
             } else {
-                capacity.min(1024 + BATCH)
+                capacity.min(1024 + g.inkling_batch())
+            };
+            // The last page of a packed attention tile is loaded in full.
+            let rows = if g.inkling_tiles() {
+                rows.next_multiple_of(32)
+            } else {
+                rows
             };
             visits.push(Visit {
                 kv: g.metal.allocate(rows * stride)?,
@@ -99,23 +105,49 @@ pub(in crate::text) struct Work {
 }
 impl Work {
     pub fn new(g: &Gpu) -> Result<Self> {
-        let f = |d| g.floats(BATCH * d);
-        let act = |d| g.metal.allocate(BATCH * d * g.activations.bytes());
+        let batch = g.inkling_batch();
+        let f = |d| g.floats(batch * d);
+        let act = |d| g.metal.allocate(batch * d * g.activations.bytes());
         let rank = || g.floats(8 * VOCAB.div_ceil(256) * 16 * 2);
         // The two 2304-wide routed projections never overlap in time.
         // Draft noise reuses these same buffers only after the target pass.
-        let pair = f(8 * H)?;
+        let tiled = g.inkling_tiles();
+        let padded_routes = batch * 8 + EXPERT_TILE_ROWS - 1;
+        let pair = if tiled {
+            // Prefill may read a full final input tile. Decode reuses
+            // this allocation for all eight attention branches.
+            g.metal
+                .allocate((padded_routes * H * 2).max(8 * 8 * 32 * 32 * 128 * 4))?
+        } else {
+            f(8 * H)?
+        };
         Ok(Self {
             hidden: f(H)?,
-            bank: f(7 * H)?,
+            bank: if g.inkling_tiles() {
+                act(7 * H)?
+            } else {
+                f(7 * H)?
+            },
             prelude: f(H)?,
-            mix: f(H)?,
-            message: f(H)?,
-            adjusted: f(H)?,
-            control: act(2 * H)?,
+            mix: f(if tiled { 128 } else { H })?,
+            message: if tiled {
+                g.floats(8 * 8 * 32 * 32 * 2)?
+            } else {
+                f(H)?
+            },
+            adjusted: if g.inkling_tiles() {
+                g.floats(8 * 3 * (H + 72))?
+            } else {
+                f(H)?
+            },
+            control: if tiled {
+                g.metal.allocate(8 * 64 * 2048 * 2)?
+            } else {
+                act(2 * H)?
+            },
             low: f(64)?,
             norm: [act(H)?, act(H)?, act(H)?],
-            q: f(4096)?,
+            q: f(if tiled { 3072 } else { 4096 })?,
             k: f(1024)?,
             v: f(1024)?,
             kd: f(32)?,
@@ -123,14 +155,20 @@ impl Work {
             rel: f(384)?,
             gate: f(3072)?,
             sink: f(24)?,
-            context: act(4096)?,
+            context: act(if tiled { 3072 } else { 4096 })?,
             output: f(H)?,
             ids: f(8)?,
             weights: f(8)?,
-            groups: g.floats(BATCH * 8 + 128 * 31)?,
+            groups: g.floats(batch * 8 + 128 * 31)?,
             dispatch: g.floats(8)?,
             pair: pair.clone(),
-            gated: act(8 * 1152)?,
+            // The last down tile may load a padded intermediate.
+            gated: if g.inkling_tiles() {
+                g.metal
+                    .allocate(padded_routes * 1152 * g.activations.bytes())?
+            } else {
+                act(8 * 1152)?
+            },
             expert_out: pair,
             draft_up: g.floats(8 * 6912)?,
             taps: act(4 * H)?,

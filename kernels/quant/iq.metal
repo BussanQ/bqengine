@@ -13,6 +13,22 @@ inline uint read_le32(device const uchar *p) {
 inline float read_factor(device const uchar *p) {
     return float(as_type<half>(ushort(read_le16(p))));
 }
+// IQ2_XXS and IQ2_XS encode seven sign bits and an even parity bit.
+// Expand them at compile time to one 0/1 byte per weight. All grid
+// magnitudes are non-zero and below 128, so negating a byte by xor+1
+// never carries into its neighbour.
+struct Iq2Signs { uint2 bits[128]; };
+constexpr Iq2Signs iq2_signs(){
+    Iq2Signs table{};
+    for(uint i=0;i<128;i++){
+        uint mask=i;
+        for(uint b=0;b<7;b++)mask^=((i>>b)&1)<<7;
+        for(uint j=0;j<8;j++)table.bits[i][j/4]|=((mask>>j)&1)<<(8*(j%4));
+    }
+    return table;
+}
+constant constexpr auto IQ2_SIGNS=iq2_signs();
+
 inline float4 sign_mask(uint mask) {
     return select(float4(1.f),float4(-1.f),(uint4(mask)&uint4(1,2,4,8))!=0);
 }
@@ -24,10 +40,12 @@ inline Octet decode_octet(device const uchar *row,uint col,uint kind,device cons
     if(kind==42){
         device const uchar *b=row+(col/64)*18;
         const uint q=read_le16(b+2+(col%64)/4);
-        const uint4 shift=uint4(0,2,4,6);
+        // Half has unit spacing at 1024. Insert each 2-bit code into
+        // the mantissa, then subtract 1025 exactly. Scaling stays FP32.
+        const ushort4 v=ushort4(q)>>ushort4(0,2,4,6);
         float d=read_factor(b);
-        out.a=(float4((uint4(q)>>shift)&3u)-1.f)*d;
-        out.b=(float4((uint4(q>>8)>>shift)&3u)-1.f)*d;
+        out.a=float4(as_type<half4>((v&ushort(3))|ushort(0x6400))-half(1025))*d;
+        out.b=float4(as_type<half4>(((v>>8)&ushort(3))|ushort(0x6400))-half(1025))*d;
     }else if(kind==40){
         device const uchar *b=row+(col/64)*36;
         const uint part=(col%64)/16, s=b[part], e=(s>>3)&15;
@@ -80,7 +98,14 @@ inline Octet decode_octet(device const uchar *row,uint col,uint kind,device cons
             mask=b[34+i];
             scale=(b[74+g]>>(4*(t/2)))&15;
         }
-        if(kind!=22)mask|=(popcount(mask)&1)<<7;
+        if(kind==16 || kind==17){
+            float d=read_factor(b)*float(1+2*scale)*.125f;
+            uint2 mag=*reinterpret_cast<device const uint2 *>(grids+idx);
+            uint2 neg=IQ2_SIGNS.bits[mask];
+            uint2 q=(mag^(neg*255u))+neg;
+            return Octet{float4(as_type<char4>(q.x))*d,float4(as_type<char4>(q.y))*d};
+        }
+        if(kind==18)mask|=(popcount(mask)&1)<<7;
         uint l=kind==18?30720+4*b[2+2*i]:idx;
         uint h=kind==18?30720+4*b[3+2*i]:idx+4;
         float d=read_factor(b)*(.5f+float(scale))*(kind==18?.5f:.25f);

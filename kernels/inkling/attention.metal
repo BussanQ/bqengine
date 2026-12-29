@@ -56,7 +56,44 @@ inline void ink_attend(device const float4 *q,device const InkKV4 *kv,device con
     float4 query=q[slot],acc=0;
     float r=(!Draft && lane<16)?rel[head*16+lane]:0;
     float peak=-INFINITY,sum=0;
-    for(uint t=start+simd;t<end;t+=4){
+    // Committed history is linear even with a speculative tree. Each
+    // strip stops at a ring seam, the relative-bias boundary or the
+    // first branched row. Only tree rows need the ancestor index lookup.
+    constexpr uint steps=4;
+    uint t=start+simd;
+    const uint limit=Draft || !paths[0]?end:p[0];
+    while(t<limit){
+        uint index=t%p[1];
+        const bool relative=!Draft && pos-t<1024;
+        uint stop=t+min(limit-t,p[1]-index);
+        if (!Draft && !relative) stop=min(stop,pos-1023);
+        uint at=index*512+khead*32+lane;
+        for(;t+4*(steps-1)<stop;t+=4*steps,at+=4*steps*512) {
+            float scores[steps];
+            float4 values[steps];
+            #pragma unroll
+            for(uint i=0;i<steps;i++){
+                uint base=at+i*4*512;
+                float score=dot(query,float4(kv[base]))*rsqrt(128.f);
+                if(relative && lane<16)score+=r*bias[(pos-t-i*4)*16+lane];
+                scores[i]=simd_sum(score);
+                values[i]=float4(kv[base+256]);
+            }
+            #pragma unroll
+            for(uint i=0;i<steps;i++){
+                float next=max(peak,scores[i]),a=exp(peak-next),b=exp(scores[i]-next);
+                acc=acc*a+b*values[i];sum=sum*a+b;peak=next;
+            }
+        }
+        for(;t<stop;t+=4,at+=4*512){
+            float score=dot(query,float4(kv[at]))*rsqrt(128.f);
+            if(relative && lane<16)score+=r*bias[(pos-t)*16+lane];
+            score=simd_sum(score);
+            float next=max(peak,score),a=exp(peak-next),b=exp(score-next);
+            acc=acc*a+b*float4(kv[at+256]);sum=sum*a+b;peak=next;
+        }
+    }
+    for(;t<end;t+=4){
         uint ix=Draft?t:physical(paths,p[0],id.y,t);
         uint at=(ix%p[1])*512+khead*32+lane;
         float score=dot(query,float4(kv[at]))*rsqrt(128.f);

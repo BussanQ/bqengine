@@ -82,7 +82,11 @@ impl Inkling<'_> {
         );
         let mut hash = DefaultHasher::new();
         (
-            "inkling2-iq1-v3",
+            if self.gpu.inkling_tiles() {
+                "inkling2-iq1-tiles-v3"
+            } else {
+                "inkling2-iq1-v3"
+            },
             self.weights,
             self.capacity,
             self.gpu.activations,
@@ -104,6 +108,10 @@ impl Inkling<'_> {
         );
         self.pos = 0;
         self.stats = Verification::default();
+        self.history.clear();
+        if self.gpu.inkling_tiles() && self.draft.is_some() {
+            self.history.extend_from_slice(prompt);
+        }
         let Some(cache) = &mut self.cache else {
             return Ok((self.prefill(prompt)?, CacheReport::default()));
         };

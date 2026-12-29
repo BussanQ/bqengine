@@ -5,8 +5,9 @@ import json
 import math
 from pathlib import Path
 import re
+from statistics import median
 
-from compare import digest, gguf_shards, require, summarize
+from compare import check_inkling_layout, digest, gguf_shards, require, summarize
 from quality import CASES, answer_prefix, answer_text, grade, scores
 
 
@@ -60,6 +61,21 @@ def read_quality(path):
     return c, summary
 
 
+def draft_counts(row, name):
+    e = row['engine']
+    accepted, proposed = (('accepted', 'proposed') if name == 'bq'
+                          else ('accepted_draft_tokens', 'drafted_tokens'))
+    return int(e['cycles']), int(e[accepted]), int(e[proposed])
+
+
+def verification_summary(measured, name):
+    """Use the client interval after first token. The engines can count cycles differently."""
+    cycles, accepted, proposed = zip(*(draft_counts(pair[name], name) for pair in measured))
+    cost = median((pair[name]['total_ms'] - pair[name]['ttft_ms']) / count
+                  for pair, count in zip(measured, cycles))
+    return dict(cycles=median(cycles), accepted=median(accepted), proposed=median(proposed), cycle_ms=cost)
+
+
 def check_runtime(config, row, name, where):
     runtime, engine = row['runtime'], row['engine']
     require(int(runtime['max_context']) == config['context'] and runtime['verify_rows'] == config['rows'],
@@ -67,8 +83,10 @@ def check_runtime(config, row, name, where):
     require(runtime['kv'] == config['kv'] and runtime['state'] == config['state'],
             f'{where}: inconsistent precision')
     limit = runtime['metal_limit_bytes' if name == 'bq' else 'memory_limit_bytes']
-    require(int(limit) == config['memory'] << 20 and int(engine['cycles']) > 0,
+    cycles, accepted, proposed = draft_counts(row, name)
+    require(int(limit) == config['memory'] << 20 and cycles > 0,
             f'{where}: wrong budget or missing verification cycles')
+    require(0 <= accepted <= min(proposed, row['output']), f'{where}: invalid draft counts')
     require(row['process_peak_bytes'] == max(runtime['process_peaks']) > 0, f'{where}: process peak')
     family = config.get('family')
     inkling = family == 'Inkling-2-Mini'
@@ -79,6 +97,7 @@ def check_runtime(config, row, name, where):
         elif inkling:
             require(runtime['attention_layers'] == 48, f'{where}: wrong Inkling layer visits')
     if name == 'bq':
+        check_inkling_layout(runtime)
         require(int(runtime['ple_bytes']) == (0 if inkling else 32 << 20), f'{where}: wrong PLE budget')
         require(runtime['activations'] == config['activations'][name] and runtime['draft'] == 'dflash2-bf16',
                 f'{where}: wrong activations or draft')
@@ -100,7 +119,7 @@ def check_runtime(config, row, name, where):
             require(not runtime['disk_limit_bytes'], f'{where}: unexpected disk cache')
 
 
-def read_report(path):
+def read_pairs(path):
     with path.open() as f:
         lines = [json.loads(line) for line in f]
     require(len(lines) >= 15 and 'config' in lines[0] and 'summary' in lines[-1],
@@ -135,21 +154,55 @@ def read_report(path):
                                  row['ttft_ms'], rel_tol=1e-8), f'{where}: prefill rate')
         if i >= 0:
             measured.append(pair)
+    require(len({p['bq']['runtime'].get('inkling_kernels') for p in lines[1:-1]}) == 1,
+            f'{path}: Inkling kernels changed between rounds')
     summary = summarize(measured)
     require(summary == lines[-1]['summary'], f'{path}: summary differs from measurements')
+    return c, summary, measured
+
+
+def read_report(path):
+    c, summary, _ = read_pairs(path)
     return c, summary
+
+
+def compare_builds(before, after):
+    """Compare the same workload across builds. Keep changes in verification work visible."""
+    old, old_summary, old_rows = before
+    new, new_summary, new_rows = after
+    for key in sorted((old.keys() | new.keys()) - {'binary_sha256', 'started_utc'}):
+        require(key in old and key in new and old[key] == new[key], f'baseline differs in {key}')
+    require(len(old_rows) == len(new_rows) > 0, 'baseline round count differs')
+    a = verification_summary(old_rows, 'bq')
+    b = verification_summary(new_rows, 'bq')
+    pairs = [(x['bq'], y['bq']) for x, y in zip(old_rows, new_rows)]
+    require(all((x['source'], x['cached']) == (y['source'], y['cached']) for x, y in pairs),
+            'baseline cache reuse differs')
+    return dict(
+        old_cycle_ms=a['cycle_ms'], new_cycle_ms=b['cycle_ms'],
+        cycle_change=b['cycle_ms']/a['cycle_ms'] - 1,
+        decode_change=new_summary['bq']['decode_tok_s']['median']/old_summary['bq']['decode_tok_s']['median'] - 1,
+        total_change=new_summary['bq']['total_ms']['median']/old_summary['bq']['total_ms']['median'] - 1,
+        same_text=sum(x['text_sha256'] == y['text_sha256'] for x, y in pairs),
+        same_counts=sum(draft_counts(x, 'bq') == draft_counts(y, 'bq') for x, y in pairs),
+    )
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--same-build', action='store_true',
                         help='require one binary, machine, model bundle and precision across all files')
+    parser.add_argument('--baseline-dir', type=Path,
+                        help='compare BQEngine timing and outputs against same-named JSONL runs in this directory')
     parser.add_argument('reports', nargs='+', type=Path)
     args = parser.parse_args()
-    first = None
+    first = first_baseline = None
     for path in args.reports:
         quality = path.suffix == '.json'
-        c, s = read_quality(path) if quality else read_report(path)
+        if quality:
+            c, s = read_quality(path)
+        else:
+            c, s, measured = read_pairs(path)
         if args.same_build and first is not None:
             same_build(first, c, path)
         first = first or c
@@ -161,12 +214,32 @@ def main():
             continue
         print(f'{path.name}  {c["case"]} {c["tokens"]} → {c["generate"]}  {c["cache"]} / {c["rows"]}  '
               f'T={c["temperature"]}  build={c["binary_sha256"][:12]}')
+        settings = measured[0]['bq']['runtime']
+        if 'inkling_kernels' in settings:
+            print(f'  BQ Inkling {settings["inkling_kernels"]}  draft projection {settings["draft_projection"]}')
         print('  metric                 BQ median        P95      stdev     Splash median        P95      stdev    BQ/Splash')
         for key, ratio in s['comparison'].items():
             a, b = s['bq'][key], s['splash'][key]
             print(f'  {key:18} {a["median"]:12.2f} {a["p95"]:10.2f} {a["stdev"]:10.2f}  '
                   f'{b["median"]:15.2f} {b["p95"]:10.2f} {b["stdev"]:10.2f}  {ratio["bq_over_splash"]:11.1%}')
         print(f'  identical completions {s["same_text"]}/{s["pairs"]}')
+        for name in ('bq', 'splash'):
+            v = verification_summary(measured, name)
+            print(f'  {name:6} unique_texts={s["unique_texts"][name]}  '
+                  f'medians  cycles={v["cycles"]:g}  accepted={v["accepted"]:g}  '
+                  f'proposed={v["proposed"]:g}  client_ms_per_cycle={v["cycle_ms"]:.2f}')
+        if args.baseline_dir:
+            previous = args.baseline_dir / path.name
+            before = read_pairs(previous)
+            if args.same_build and first_baseline is not None:
+                same_build(first_baseline, before[0], previous)
+            first_baseline = first_baseline or before[0]
+            diff = compare_builds(before, (c, s, measured))
+            print(f'  BQ vs {before[0]["binary_sha256"][:12]}  '
+                  f'ms/cycle {diff["old_cycle_ms"]:.2f} -> {diff["new_cycle_ms"]:.2f} '
+                  f'({diff["cycle_change"]:+.1%})  decode {diff["decode_change"]:+.1%}  '
+                  f'total {diff["total_change"]:+.1%}  identical text {diff["same_text"]}/{len(measured)}  '
+                  f'same cycle/proposal/acceptance counts {diff["same_counts"]}/{len(measured)}')
 
 
 if __name__ == '__main__':

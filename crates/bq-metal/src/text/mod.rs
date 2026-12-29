@@ -1,4 +1,4 @@
-//! Native Metal text inference for Qwen4-35B-A3B GGUF.
+//! Native Metal text inference for Qwen4-35B-A3B and Inkling-2-Mini GGUF.
 mod checkpoint;
 mod draft;
 pub use checkpoint::CacheReport;
@@ -44,7 +44,7 @@ impl Activations {
 mod embedding;
 mod gpu;
 mod inkling;
-pub use inkling::Inkling;
+pub use inkling::{Inkling, InklingKernels};
 mod layer;
 mod sampling;
 mod state;

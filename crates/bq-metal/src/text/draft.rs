@@ -17,6 +17,9 @@ impl Load<'_> {
         let m = self
             .file
             .tensor(&format!("{}{name}.weight", self.prefix), &[rows, cols])?;
+        if self.gpu.inkling_tiles() {
+            return self.gpu.pack_inkling(m, rows, None, true);
+        }
         self.gpu.linear(m, rows)
     }
     pub(super) fn values(&self, name: &str, dims: &[usize]) -> Result<Buffer> {

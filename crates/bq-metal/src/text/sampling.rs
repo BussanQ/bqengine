@@ -9,6 +9,14 @@ pub(super) struct Sampling {
     pub seed: u64,
 }
 impl Sampling {
+    pub(super) fn noise_params(self) -> [u32; 3] {
+        [
+            self.seed as u32,
+            (self.seed >> 32) as u32,
+            self.temperature.to_bits(),
+        ]
+    }
+
     fn uniform(self, pos: usize) -> f64 {
         let mut x = self
             .seed
@@ -111,6 +119,29 @@ impl Draws {
             return;
         }
         let b = b.into();
+        if pass.uses_inkling_tiles() {
+            let mut params = [0; HISTORY_ROWS + 4];
+            params[..3].copy_from_slice(&self.sampling.noise_params());
+            params[3] = b.vocab as u32;
+            for (i, &pos) in self.positions[..self.count].iter().enumerate() {
+                params[4 + i] = pos as u32;
+            }
+            pass.dispatch(
+                "ink_race_partial",
+                b.vocab.div_ceil(256),
+                self.count,
+                &[b.logits, b.top, &b.rank[0]],
+                &params[..4 + self.count],
+            );
+            pass.dispatch(
+                "ink_race_pick",
+                1,
+                self.count,
+                &[b.logits, &b.rank[0], &b.rank[1]],
+                &params[3..4],
+            );
+            return;
+        }
         let mut params = [0; HISTORY_ROWS + 1];
         params[0] = self.sampling.temperature.to_bits();
         for i in 0..self.count {

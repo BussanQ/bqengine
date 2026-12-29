@@ -1,6 +1,8 @@
 # BQEngine
 
-Rust + Metal 原生的 Apple Silicon 推理引擎，已能用本地 Qwen4-35B-A3B 和 Inkling-2-Mini GGUF 生成文本，支持 DFlash2 推测解码与多级前缀缓存。**当前是实验版本，未通过 V0.4 单请求和 V0.5 长上下文性能验收。** 已测 Qwen4 `UD-Q4_K_XL` 和 Inkling-2-Mini `UD-IQ1_S`，两者各配自己的 BF16 DFlash2。其他模型、量化和 MLX 路径需单独验证。暂无 HTTP 服务。见[技术方案](docs/BQEngine-技术方案-v1.0.md)与[开发记录和实测数据](docs/task.md)。
+BQEngine 专注于 Apple Silicon 上的 Rust + Metal 底层推理。V1.0 规划交付可独立集成的 Rust 推理库，保留 CLI 用于本地推理、诊断和基准测试。界面、网络服务、安装和更新由宿主程序负责。
+
+**当前是实验版本，未通过 V0.4 单请求和 V0.5 长上下文性能验收。** 已支持本地 GGUF 文本生成、DFlash2 推测解码与多级前缀缓存。已测 Qwen4 `UD-Q4_K_XL` 和 Inkling-2-Mini `UD-IQ1_S`，两者各配自己的 BF16 DFlash2。其他模型、量化和 MLX 路径需单独验证。见[技术方案](docs/BQEngine-技术方案-v1.0.md)与[开发记录和实测数据](docs/task.md)。
 
 ## 无模型自检
 
@@ -18,6 +20,16 @@ cargo run --release -- bench --synthetic
 ## Inkling-2-Mini UD-IQ1_S
 
 此路径针对 Unsloth 的 `inkling2_loop` 文本权重和 [incoai BF16 DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)。[主模型](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1)与草稿文件合计约 8.75 GB。无需视觉投影器或 DSpark。其他量化和旧的 `inkling2` 布局未验证。
+
+分块路径直接移植了 [Splash 1.9.3 的 Metal 实现](kernels/inkling/splash/README.md)。运行 BQEngine 只需本地模型和系统 Metal。分块实现沿用上游 [Apache 2.0 许可](kernels/inkling/splash/LICENSE)和 [ggml 声明](kernels/inkling/splash/THIRD_PARTY_NOTICES)。
+
+| `--inkling-kernels` | 行为 |
+|---|---|
+| `auto`（默认） | macOS 26 及以上、Metal 4、Apple9 双元素矩阵布局、BF16 激活和 KV 同时满足时启用分块路径。其他配置沿用原路径 |
+| `tiled` | 强制使用分块实现。条件不满足时返回错误。用本机 M4 Pro 做过验证 |
+| `standard` | 使用原实现，保留 BF16 草稿投影，可在同一程序内做对照 |
+
+CLI 默认激活仍为 FP32。下例显式选择 BF16 激活和 KV。启用分块内核后，启动日志会显示 `inkling_kernels=tiled`。启用草稿时，`draft=dflash2-bf16` 表示输入文件，`draft_projection=af4g64` 表示草稿投影已在内存中转成每组 64 个权重的 4 位格式。两种内核使用独立的前缀缓存，舍入和采样差异可能改变生成结果。
 
 本机已有权重时可跳过下载。新环境只需以下三个文件，版本与实测记录一致。
 
@@ -37,7 +49,8 @@ DRAFT="$HUB/models--incoai--Inkling-2-Mini-DFlash2/snapshots/4f9088ea66c21f2b99e
 cargo build --release --locked -p bq-cli
 BQ=./target/release/bqengine
 
-"$BQ" run --model "$MODEL" --draft "$DRAFT" --activations bf16 \
+"$BQ" run --model "$MODEL" --draft "$DRAFT" --activations bf16 --kv-format bf16 \
+  --inkling-kernels auto \
   --verify-rows auto --max-memory-mib 16384 --max-tokens 160 \
   --prompt '1+1等于几？只输出数字。'
 
@@ -55,10 +68,41 @@ python3 -B benchmarks/draft_gain.py target/inkling-cold.jsonl \
   --model "$MODEL" --draft "$DRAFT" --out target/inkling-gain.json
 ```
 
+复现其余场景时，沿用上面的 `MODEL` 和 `DRAFT`。第一条命令只把代码冷请求的输出延长到 256 个 token。其余性能对照生成 64 个 token，短答案允许提前结束。重启 SSD 的每轮都会先建立缓存，再启动新进程计时。
+
+```sh
+python3 -B benchmarks/compare.py --model "$MODEL" --draft "$DRAFT" \
+  --case code --tokens 512 --generate 256 --rows auto --cache cold \
+  --context 8192 --memory 16384 --activations bf16 --record-text --out target/inkling-cold-256.jsonl
+for cache in cold hot
+do
+  python3 -B benchmarks/compare.py --model "$MODEL" --draft "$DRAFT" \
+    --case code --tokens 512 --generate 64 --rows all --cache "$cache" \
+    --context 8192 --memory 16384 --cache-mib 1024 --activations bf16 \
+    --record-text --out "target/inkling-512-all-$cache.jsonl"
+done
+python3 -B benchmarks/compare.py --model "$MODEL" --draft "$DRAFT" \
+  --case zh --tokens 512 --generate 64 --rows auto --cache cold --temperature 0.65 --seed 71 \
+  --context 8192 --memory 16384 --activations bf16 --record-text --out target/inkling-zh-sampled.jsonl
+for cache in cold ssd
+do
+  python3 -B benchmarks/compare.py --model "$MODEL" --draft "$DRAFT" \
+    --case code --tokens 8192 --generate 64 --rows all --cache "$cache" \
+    --context 9216 --memory 16384 --cache-mib 1024 --activations bf16 \
+    --record-text --out "target/inkling-8192-all-$cache.jsonl"
+done
+python3 -B benchmarks/verify.py --model "$MODEL" --draft "$DRAFT" --single \
+  --case code --tokens 512 --context 8192 --generate 256 --memory 16384 --activations bf16
+python3 -B benchmarks/verify.py --model "$MODEL" --draft "$DRAFT" --single \
+  --case code --tokens 8192 --context 9216 --generate 64 --memory 16384 --activations bf16
+python3 -B benchmarks/quality.py --model "$MODEL" --draft "$DRAFT" --rows all \
+  --memory 16384 --activations bf16 --generate 64 --check-target --out target/inkling-quality.json
+```
+
 - 同一个 GGUF 混用多种权重格式，`inspect` 可列出各矩阵的真实类型。命令行指定的是完整单文件。草稿与 Qwen4 不通用，跨模型配对会拒绝运行。
 - 单轮对话使用 Inkling 的系统和用户消息标记。即使关闭思考，模型也可能先生成一个思考段。普通对话只显示正文，输出上限包括模型实际生成的所有段。纯续写使用 `--raw`，管道和 `--trace` 保留原始 token。
 - 48 次层计算分别维护缓存。局部注意力保留 1024 行，全局注意力按上下文上限分配，草稿窗口为 2048 行。快照包含这些有效行和短卷积尾部。只有 Qwen4 使用 PLE、DeltaNet 和封存页增量快照。Inkling 的 `shared_kv_bytes` 为 0 不代表前缀未命中。
-- 摘要和测量见[小模型对照](docs/task.md#inkling-2-mini-性能对照)。小模型报告和 Qwen4 报告分开复核。
+- 参见[移植后的实测](docs/task.md#inkling-2-mini-直接采用-splash-内核)、[上一版优化](docs/task.md#inkling-2-mini-单轮优化)和[最初对照](docs/task.md#inkling-2-mini-性能对照)。每轮时间包括草稿、验证和收尾。比较每秒输出量时也要看生成内容和验证轮数。
 
 ## Qwen4 本地生成与缓存
 
@@ -162,15 +206,26 @@ python3 -B benchmarks/quality.py --model "$MODEL" --draft "$DRAFT" --rows all \
 
 `quality.py` 使用中文、英文、代码和数学的定向小样本，去掉回答首尾空白后逐字比对。截断计为失败。用 `--group` 复测原题的单个类别。加 `--check-target` 会再启动关闭草稿的 BQEngine，对照确认输出的每个 ID 及文本。Inkling 的两端均在模板后加入相同的正文起始标记，按原始完成文本去掉末尾消息结束符再判分。该检查不执行生成的代码，也不评价开放式续写的整体质量。
 
-[实测记录与原始数据](docs/task.md#单请求对照记录)可离线复核，无需模型或 GPU。脚本检查分片清单、轮次、缓存来源、确认输出数、文本摘要（若保存了文本）和吞吐公式，重新计算各场景统计值及标准答案得分。`--same-build` 要求同一批报告使用相同的二进制、机器、模型文件和精度。
+[Inkling 移植后实测](docs/task.md#inkling-2-mini-直接采用-splash-内核)和 [Qwen4 实测记录](docs/task.md#单请求对照记录)可离线复核，无需模型或 GPU。脚本检查分片清单、轮次、缓存来源、确认输出数、提议和接受数、文本摘要（若保存了文本）及吞吐公式，重新计算各场景统计值和标准答案得分。`--same-build` 要求同一批报告使用相同的二进制、机器、模型文件和精度。
+
+`client_ms_per_cycle` 的计算方法是先将每条正式请求从收到首 token 到结束的时间除以该引擎报告的验证周期数，再取中位数。该值包括客户端传输及收尾时间。两个引擎的周期计数边界可能不同。
+
+要单独比较主模型验证，可以查看[固定 8 行候选的 GPU 计时](benchmarks/results/2026-12-29/inkling-iq1-s-splash-tiles/diagnostics/README.md#固定候选树后测主模型)。用 Splash 记录的 12 棵树固定候选、父节点和已提交的历史，分别统计草稿和主模型的 GPU 时间。`fixed_rows.py` 会离线核对输入、保留路径、真实预测摘要和每轮的测量值。实际生成速度使用上面的独立请求测试。
+
+`--baseline-dir` 按同名 JSONL 比较两个构建。除二进制摘要和开始时间外，配置和输入 ID 必须一致，BQEngine 的缓存来源和复用量也必须相同。报告同时显示新旧 BQEngine 的解码、每轮耗时和总耗时变化，以及逐轮文本和验证计数相同的次数。加 `--same-build` 可分别检查新旧两批构建的一致性。
 
 ```sh
-RESULTS=benchmarks/results/2026-12-29/inkling-iq1-s
+BASE=benchmarks/results/2026-12-29/inkling-iq1-s-optimized
+RESULTS=benchmarks/results/2026-12-29/inkling-iq1-s-splash-tiles
+python3 -B benchmarks/report.py --same-build --baseline-dir "$BASE" "$RESULTS"/*.jsonl
 # 复核 Qwen4 时改用 RESULTS=benchmarks/results/2026-12-29/final
 python3 -B benchmarks/report.py --same-build "$RESULTS"/*.jsonl "$RESULTS"/quality-*.json
 # 仅 Inkling 的补充实验，离线验证分开进行。
 python3 -B benchmarks/draft_gain.py "$RESULTS/code-512-auto-cold.jsonl" \
   --check "$RESULTS/diagnostics/draft-gain.json"
+python3 -B benchmarks/fixed_rows.py "$RESULTS/diagnostics/fixed-rows.json"
+python3 -B benchmarks/report.py --baseline-dir "$RESULTS/diagnostics/prefill-before" \
+  "$RESULTS/code-8192-all-cold.jsonl"
 ```
 
 Darwin 进程物理占用统计可能没有计入文件映射的专家页。请同时看 `mapped_expert_bytes` 和 `engine_peak_bytes`，两者有重叠。不能把进程占用数单独当作引擎所需的全部内存。

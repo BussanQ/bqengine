@@ -65,6 +65,8 @@ inline void matrix_tile(device const uchar *w,device const Act *x,device float *
         threadgroup_barrier(mem_flags::mem_threadgroup);
         threadgroup float4 *dst=reinterpret_cast<threadgroup float4 *>(tiles)+tid*2;
         if(K==HEAD_Q6)head_weights(w+size_t(r)*p[2],block,tid,dst);
+        else if(K==HEAD_IQ4)
+            iq4_panel(w+size_t(r)*p[2],block,tid,reinterpret_cast<threadgroup char2 *>(tiles+1280),dst);
         else if(K==MIXED_TILE) {
             if(p[3]==12)unpack8<12>(row,block,j,dst);
             else if(p[3]==13)unpack8<13>(row,block,j,dst);

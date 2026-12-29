@@ -2,21 +2,36 @@
 // block stream, slots 5 and 6 the messages from the preceding core pass.
 constant uint IH=2304, IC=6656, IR=16;
 
+// Pipeline the loads of a single 2304-channel row without changing the lane reduction.
+inline float ink_rms(device const float *x,uint lane){
+    float sum=0;
+    #pragma unroll 12
+    for(uint i=0;i<IH/32;i++){
+        float v=x[i*32+lane];
+        sum+=v*v;
+    }
+    return rsqrt(simd_sum(sum)/float(IH)+1e-6f);
+}
 kernel void ink_embed(device float *x [[buffer(0)]],device const float *w [[buffer(1)]],GRID){
     x+=id.y*IH;
-    float inv=rms(x,IH,lane);
+    float inv=ink_rms(x,lane);
     for(uint j=lane;j<IH;j+=32)x[j]=x[j]*inv*w[j];
 }
 kernel void ink_norm(device const float *x [[buffer(0)]],device const float *w [[buffer(1)]],
                      device Act *out [[buffer(2)]],GRID){
     x+=id.y*IH;out+=id.y*IH;
-    float inv=rms(x,IH,lane);
-    for(uint j=lane;j<IH;j+=32)out[j]=Act(x[j]*inv*w[j]);
+    float inv=ink_rms(x,lane);
+    for(uint j=lane;j<IH/4;j+=32){
+        float4 val=reinterpret_cast<device const float4 *>(x)[j];
+        float4 scale=reinterpret_cast<device const float4 *>(w)[j];
+        reinterpret_cast<device Act4 *>(out)[j]=Act4(val*inv*scale);
+    }
 }
 kernel void ink_store(device const float *x [[buffer(0)]],device float *bank [[buffer(1)]],ARGS,GRID){
     x+=id.y*IH; bank+=(p[0]*p[1]+id.y)*IH;
-    float inv=rms(x,IH,lane);
-    for(uint j=lane;j<IH;j+=32)bank[j]=x[j]*inv;
+    float inv=ink_rms(x,lane);
+    for(uint j=lane;j<IH/4;j+=32)
+        reinterpret_cast<device float4 *>(bank)[j]=reinterpret_cast<device const float4 *>(x)[j]*inv;
 }
 kernel void ink_prelude(device const float *x [[buffer(0)]],device float *saved [[buffer(1)]],GRID){
     uint i=id.y*IH+id.x*32+lane;
@@ -26,7 +41,7 @@ kernel void ink_reset(device float *x [[buffer(0)]],device const float *saved [[
                       device float *bank [[buffer(2)]],ARGS,GRID){
     x+=id.y*IH;saved+=id.y*IH;bank+=id.y*IH;
     const uint stride=p[0]*IH;
-    float inv=rms(x,IH,lane);
+    float inv=ink_rms(x,lane);
     for(uint j=lane;j<IH;j+=32){
         bank[5*stride+j]=bank[2*stride+j];
         bank[6*stride+j]=x[j]*inv;
@@ -43,6 +58,7 @@ inline void ink_mix_width(device const float4 *bank,device const float4 *query,d
     bank+=p[1]*stride+id.y*(IH/4);
     query+=p[3]*(IH/4);
     float prob[count]={0};
+    #pragma unroll 6
     for(uint j=lane;j<IH/4;j+=32){
         float4 q=query[j];
         for(uint s=0;s<count;s++)prob[s]+=dot(bank[stride*s+j],q);
@@ -54,6 +70,7 @@ inline void ink_mix_width(device const float4 *bank,device const float4 *query,d
     }
     float sum=0;
     for(uint s=0;s<count;s++){prob[s]=exp(prob[s]-peak);sum+=prob[s];}
+    #pragma unroll 6
     for(uint j=lane;j<IH/4;j+=32){
         float4 y=0;
         for(uint s=0;s<count;s++)y+=prob[s]*bank[stride*s+j];
@@ -73,27 +90,33 @@ kernel void ink_ctrl_input(device const float *x [[buffer(0)]],device const floa
                            device Act *out [[buffer(2)]],GRID){
     device const float *src=(id.x?message:x)+id.y*IH;
     out+=(id.y*2+id.x)*IH;
-    float inv=rms(src,IH,lane);
-    for(uint j=lane;j<IH;j+=32)out[j]=Act(src[j]*inv);
+    float inv=ink_rms(src,lane);
+    for(uint j=lane;j<IH/4;j+=32)
+        reinterpret_cast<device Act4 *>(out)[j]=Act4(reinterpret_cast<device const float4 *>(src)[j]*inv);
 }
 // The two low-rank projections share a 64-wide input. A SIMD group
-// consumes both weight rows once to control up to eight different tokens.
+// consumes both weight rows once to control up to 8 different tokens.
 kernel void ink_control(device const float *x [[buffer(0)]],device const float *msg [[buffer(1)]],
                         device const float *low [[buffer(2)]],device const float *gain [[buffer(3)]],
                         device const float *forget [[buffer(4)]],device float *out [[buffer(5)]],ARGS,
                         GRID,uint simd [[simdgroup_index_in_threadgroup]]){
     const uint channel=id.x*4+simd,base=channel*64+lane;
     float2 a=float2(gain[base],forget[base]), b=float2(gain[base+32],forget[base+32]);
+    // Keep one result per lane, then run both nonlinearities only
+    // once per batch instead of once per output element in lane zero.
+    float2 row=0;
     for(uint i=0;i<8;i++){
         uint token=id.y*8+i;
         if(token>=p[0])break;
         uint offset=token*64+lane;
         float2 v=simd_sum(low[offset]*a+low[offset+32]*b);
-        if(!lane){
-            uint index=token*IH+channel;
-            float2 control=tanh(v);
-            out[index]=x[index]*(1.f-control.y)+msg[index]*control.x;
-        }
+        if(lane==i)row=v;
+    }
+    uint token=id.y*8+lane;
+    if(lane<8 && token<p[0]){
+        uint index=token*IH+channel;
+        float2 control=tanh(row);
+        out[index]=x[index]*(1.f-control.y)+msg[index]*control.x;
     }
 }
 

@@ -9,8 +9,10 @@ import unittest
 
 from compare import bq_request, bq_settings, identity, manifest, measurements, model_files, short_prompt, summarize
 from draft_gain import summarize as draft_summary
+from fixed_rows import prediction_differences, retained_tokens, summarize as fixed_summary
 from quality import CASES, answer_prefix, answer_text, grade, scores
-from report import check_identity, check_runtime, read_quality, read_report, same_build
+from report import (check_identity, check_runtime, compare_builds, read_pairs, read_quality,
+                    read_report, same_build, verification_summary)
 
 
 def config():
@@ -24,6 +26,42 @@ def config():
 
 
 class ReportTests(unittest.TestCase):
+    def test_fixed_tree_checks_next_token_on_retained_rows_including_last_anchor(self):
+        tree = dict(origin=512, tokens=list(range(8)), parents=[0, 0, 0, 1, 3, 2, 2, 5], retained_rows=[0, 2, 5])
+        # The first retained row predicts output 2, and the last one predicts
+        # the first token of the next cycle, which is absent from this tree.
+        scores = [2, 0, 4, 0, 0, 10, 0, 0]
+        sha = hashlib.sha256(json.dumps([[512, scores]], separators=(',', ':')).encode()).hexdigest()
+        data = dict(inputs=[tree], confirmed_prefix=[0, 2, 5], splash_output=[0, 2, 5, 10],
+                    release_sha256={'tiled': '1' * 64}, target_predictions={'tiled': [scores]},
+                    rounds=[dict(tiled=dict(prediction_digest=sha))])
+        self.assertEqual(prediction_differences(data), {'tiled': [3]})
+        scores[5] = 11
+        with self.assertRaises(RuntimeError):
+            prediction_differences(data)
+
+    def test_fixed_tree_checks_paths_and_recomputes_paired_gpu_time(self):
+        tree = dict(origin=512, tokens=list(range(8)), parents=[0, 0, 0, 1, 3, 2, 2, 5], retained_rows=[0, 2, 5])
+        self.assertEqual(retained_tokens([tree, dict(tree, origin=515)], 512), [0, 2, 5] * 2)
+        for edit in (dict(origin=511), dict(parents=[0] * 7 + [7]), dict(retained_rows=[0, 1, 5]),
+                     dict(tokens=[1.5] * 8), dict(retained_rows=[0, True])):
+            with self.assertRaises(RuntimeError):
+                retained_tokens([dict(tree, **edit)], 512)
+        records = []
+        for i in range(-3, 10):
+            entry = dict(prediction_digest='1' * 64, draft_ms=[1., 3.], target_ms=[50., 30.] if i >= 0 else [100., 100.])
+            records.append(dict(round=i, order=['tiled', 'splash'], tiled=entry, splash=entry))
+        data = dict(inputs=[tree, dict(tree, origin=515)], warmup=3, runs=10, rounds=records,
+                    release_sha256=dict(tiled='2' * 64), diagnostic_sha256=dict(tiled='3' * 64, splash='4' * 64))
+        self.assertEqual(fixed_summary(data)['tiled']['gpu_ms']['median'], 42.)
+        with self.assertRaises(RuntimeError):
+            fixed_summary(dict(data, diagnostic_sha256={'tiled': '3' * 64}))
+        with self.assertRaises(RuntimeError):
+            fixed_summary(dict(data, rounds=[dict(records[0], order=['tiled', 'tiled']), *records[1:]]))
+        records[5]['tiled']['target_ms'] = [1., float('nan')]
+        with self.assertRaises(RuntimeError):
+            fixed_summary(data)
+
     def test_replay_rejects_incomplete_pairs_or_tampered_counts_text_and_summary(self):
         c = config()
         pairs = []
@@ -34,7 +72,8 @@ class ReportTests(unittest.TestCase):
                                ple_bytes=32<<20, disk_limit_bytes=0,
                                process_peaks=[90, 100], memory_limit_bytes=1<<20, metal_limit_bytes=1<<20,
                                peak_bytes=80, draft_resident_bytes=22, draft='dflash2-bf16', activations='bf16')
-                engine = dict(cycles=1, prompt_tokens=2, output_tokens=3, invalid_cache=0,
+                engine = dict(cycles=1, accepted='1', proposed='2', accepted_draft_tokens=1, drafted_tokens=2,
+                              prompt_tokens=2, output_tokens=3, invalid_cache=0,
                               cached_tokens=0, cache='miss', metal_peak_bytes=80)
                 row = measurements(1., 1.125, 1.5, b'abc', 2, 0, 3, 'miss', engine)
                 row.update(engine_peak_bytes=80, process_peak_bytes=100, runtime=runtime)
@@ -49,8 +88,14 @@ class ReportTests(unittest.TestCase):
                 return read_report(path)
 
             self.assertEqual(check(lines)[1]['pairs'], 10)
+            self.assertEqual(read_pairs(path)[2], pairs[3:])
             with self.assertRaises(RuntimeError):
                 check(lines[:-1])
+            for name, key, value in [('bq', 'accepted', '3'), ('splash', 'accepted_draft_tokens', -1),
+                                     ('bq', 'proposed', '0'), ('splash', 'drafted_tokens', 0)]:
+                bad = dict(pairs[0][name], engine={**pairs[0][name]['engine'], key: value})
+                with self.assertRaisesRegex(RuntimeError, 'invalid draft counts'):
+                    check([lines[0], {**pairs[0], name: bad}, *lines[2:]])
             for k, value in [('output', 2), ('text', 'abc!'), ('ttft_ms', 60), ('source', 'memory'),
                              ('runtime', dict(runtime, kv='fp32')), ('engine', dict(engine, invalid_cache=1))]:
                 changed = dict(pairs[5], bq={**pairs[5]['bq'], k: value})
@@ -58,6 +103,39 @@ class ReportTests(unittest.TestCase):
                     check([*lines[:6], changed, *lines[7:]])
             with self.assertRaises(RuntimeError):
                 check([*lines[:-1], {'summary': {}}])
+
+    def test_cycle_time_is_the_median_of_individual_client_intervals(self):
+        pairs = []
+        for cycles, elapsed in [(1, 20), (4, 40), (8, 32)]:
+            pairs.append(dict(
+                bq=dict(ttft_ms=12, total_ms=12+elapsed,
+                        engine=dict(cycles=str(cycles), proposed='9', accepted='3')),
+                splash=dict(ttft_ms=10, total_ms=10+elapsed,
+                            engine=dict(cycles=cycles, drafted_tokens=11, accepted_draft_tokens=4))))
+        self.assertEqual(verification_summary(pairs, 'bq'), dict(cycles=4, proposed=9, accepted=3, cycle_ms=10))
+        self.assertEqual(verification_summary(pairs, 'splash'), dict(cycles=4, proposed=11, accepted=4, cycle_ms=10))
+
+    def test_revision_comparison_checks_the_workload_and_exposes_different_outputs(self):
+        def report(c, duration, text, cycles, cached=0):
+            bq = dict(ttft_ms=10, total_ms=10+duration, source='miss', cached=cached, text_sha256=text,
+                      engine=dict(cycles=str(cycles), accepted='1', proposed='2'))
+            summary = dict(bq=dict(decode_tok_s=dict(median=2000/duration), total_ms=dict(median=10+duration)))
+            return c, summary, [dict(bq=bq)]
+
+        before = report(config(), 40, 'a', 2)
+        new = dict(config(), started_utc='later', binary_sha256='b'*64)
+        comparison = compare_builds(before, report(new, 20, 'a', 2))
+        self.assertEqual(comparison['cycle_change'], -0.5)
+        self.assertEqual(comparison['decode_change'], 1)
+        self.assertAlmostEqual(comparison['total_change'], -0.4)
+        self.assertEqual((comparison['same_text'], comparison['same_counts']), (1, 1))
+        changed = compare_builds(before, report(new, 20, 'b', 1))
+        self.assertEqual((changed['same_text'], changed['same_counts'], changed['cycle_change']), (0, 0, 0))
+        for key, value in [('ids', [2, 1]), ('rows', 'all'), ('temperature', 1), ('memory', 2)]:
+            with self.assertRaisesRegex(RuntimeError, key):
+                compare_builds(before, report({**new, key: value}, 20, 'a', 2))
+        with self.assertRaisesRegex(RuntimeError, 'cache reuse'):
+            compare_builds(before, report(new, 20, 'a', 2, cached=1))
 
     def test_identity_requires_all_shards_and_cohort_rejects_different_builds(self):
         c = config()
@@ -119,6 +197,14 @@ class ReportTests(unittest.TestCase):
         ready = (b'ready family=Inkling-2-Mini draft=dflash2-bf16 verify_rows=auto activations=bf16 '
                  b'kv=bf16 state=fp32 max_context=8 ple_bytes=0 metal_limit_bytes=1048576')
         bq_settings(settings, ready)
+        tiled = ready + b' inkling_kernels=tiled draft_projection=af4g64 mapped_expert_bytes=0'
+        bq_settings(settings, tiled)
+        bq_settings(settings, ready + b' inkling_kernels=standard draft_projection=bf16')
+        bq_settings(settings, tiled.replace(b'dflash2-bf16', b'off').replace(b'af4g64', b'off'), target_only=True)
+        for bad in (tiled.replace(b'af4g64', b'bf16'), tiled.replace(b'mapped_expert_bytes=0', b'mapped_expert_bytes=1'),
+                    tiled.replace(b'inkling_kernels=tiled', b'inkling_kernels=auto')):
+            with self.assertRaisesRegex(RuntimeError, 'Inkling'):
+                bq_settings(settings, bad)
         with self.assertRaisesRegex(RuntimeError, 'family'):
             bq_settings(settings, ready.replace(b'Inkling-2-Mini', b'Qwen4-35B-A3B'))
         with self.assertRaisesRegex(RuntimeError, 'budget'):
@@ -126,7 +212,8 @@ class ReportTests(unittest.TestCase):
         runtime = dict(max_context=8, kv='bf16', state='fp32', verify_rows='auto', activations='bf16',
                        ple_bytes=0, disk_limit_bytes=0, memory_limit_bytes=1<<20, process_peaks=[1, 20],
                        draft_resident_bytes=10, peak_bytes=15, attention_layers=48)
-        row = dict(engine=dict(cycles=1), runtime=runtime, engine_peak_bytes=15, process_peak_bytes=20)
+        row = dict(engine=dict(cycles=1, drafted_tokens=2, accepted_draft_tokens=1), output=3,
+                   runtime=runtime, engine_peak_bytes=15, process_peak_bytes=20)
         check_runtime(c, row, 'splash', 'inkling')
         for key, wrong in [('attention_layers', 24), ('ple_bytes', 32<<20), ('activations', 'fp32')]:
             with self.assertRaises(RuntimeError):

@@ -1,5 +1,6 @@
 //! Internal encoder. A forward pass (multiple tokens and all layers) uses one
 //! command buffer. No host round-trips for routing or intermediate activations.
+mod inkling_tiles;
 use crate::*;
 use bq_formats::Weights;
 use bq_tensor::{Kind, Matrix};
@@ -97,6 +98,7 @@ pub(super) struct Gpu {
     pub activations: super::Activations,
     pub mapped_expert_bytes: std::cell::Cell<usize>,
     pub(super) inkling: bool,
+    ink_tiles: Option<inkling_tiles::Scratch>,
     kernels: HashMap<&'static str, Pipeline>,
 }
 
@@ -161,6 +163,7 @@ impl Gpu {
         let gpu = Self {
             metal,
             inkling,
+            ink_tiles: None,
             kernels,
             activations,
             mapped_expert_bytes: Default::default(),
@@ -220,8 +223,46 @@ impl Gpu {
         rows: usize,
         mapped: Option<(Buffer, usize)>,
     ) -> Result<Linear> {
+        if self.inkling_tiles() && inkling_tiles::uses_planes(m, rows) {
+            return self.pack_inkling(m, rows, mapped, false);
+        }
+        // The router is stored as F32 in the GGUF. Like Splash, narrow it
+        // only when every coefficient has an exact BF16 representation.
+        if self.inkling_tiles()
+            && m.kind() == Kind::F32
+            && m.rows() == 128
+            && m.cols() == 2304
+            && rows == m.rows()
+        {
+            let words = m.bytes().as_chunks::<4>().0;
+            ensure!(
+                words.iter().all(|&v| f32::from_le_bytes(v).is_finite()),
+                "nonfinite Inkling router"
+            );
+            if words.iter().all(|v| v[0] == 0 && v[1] == 0) {
+                let data: Vec<_> = words
+                    .iter()
+                    .map(|w| u16::from_le_bytes([w[2], w[3]]))
+                    .collect();
+                return Ok(Linear {
+                    data: self.metal.upload(&data)?,
+                    offset: 0,
+                    cols: 2304,
+                    rows: 128,
+                    stride: 4608,
+                    kind: Kind::BF16,
+                    packed_head: false,
+                    planes: None,
+                });
+            }
+        }
         let stride = u32::try_from(m.kind().stride(m.cols())?)?;
-        let packed_head = m.kind() == Kind::Q6K && rows == m.rows() && rows.is_multiple_of(32);
+        let pack = match m.kind() {
+            Kind::Q6K => Some("pack_head"),
+            Kind::Iq4Xs if self.inkling => Some("ink_pack_vocab"),
+            _ => None,
+        }
+        .filter(|_| rows == m.rows() && rows.is_multiple_of(32));
         let (mut data, offset) = match mapped {
             Some((buffer, offset)) => {
                 ensure!(
@@ -234,11 +275,11 @@ impl Gpu {
             }
             None => (self.metal.upload(m.bytes())?, 0),
         };
-        if packed_head {
+        if let Some(pack_kernel) = pack {
             let packed = self.metal.allocate(data.length())?;
             self.execute(1, |p| {
                 p.grid(
-                    "pack_head",
+                    pack_kernel,
                     (rows / 32, m.cols() / 256),
                     4,
                     &[&data, &packed],
@@ -254,7 +295,8 @@ impl Gpu {
             rows: u32::try_from(rows)?,
             stride,
             kind: m.kind(),
-            packed_head,
+            packed_head: pack.is_some(),
+            planes: None,
         })
     }
     pub fn values(&self, m: Matrix<'_>, key: &str) -> Result<Buffer> {
@@ -306,6 +348,7 @@ impl Gpu {
             f(&Pass {
                 gpu: self,
                 encoder: &encoder,
+                paths,
                 n,
                 phase,
             });
@@ -410,6 +453,7 @@ pub(super) struct Linear {
     stride: u32,
     kind: Kind,
     pub(super) packed_head: bool,
+    planes: Option<inkling_tiles::Planes>,
 }
 pub(super) struct Load<'a> {
     pub gpu: &'a Gpu,
@@ -460,10 +504,15 @@ impl Load<'_> {
 pub(super) struct Pass<'a> {
     gpu: &'a Gpu,
     encoder: &'a ProtocolObject<dyn MTLComputeCommandEncoder>,
+    paths: &'a super::tree::Paths,
     pub n: usize,
     phase: super::Phase,
 }
 impl Pass<'_> {
+    pub fn decoding(&self) -> bool {
+        self.phase == super::Phase::Decode
+    }
+
     pub fn commit_taps(&self, x: &Buffer, history: &Buffer, pos: u32, live: usize, stride: u32) {
         if self.n + 9 > super::CONV_RING {
             self.dispatch(
@@ -535,8 +584,31 @@ impl Pass<'_> {
             (start + n) * w.cols as usize <= x.length() / self.gpu.activations.bytes()
                 && n * w.rows as usize <= y.length() / 4
         );
+        if let Some(layout) = w.planes {
+            return self.packed_projection(w, layout, x, y, start, n);
+        }
+        if self.uses_inkling_tiles()
+            && w.cols == 2304
+            && matches!(w.rows, 24 | 32 | 128)
+            && matches!(w.kind, Kind::F32 | Kind::BF16)
+        {
+            let kernel = if w.kind == Kind::BF16 {
+                "ink_float_bf16"
+            } else {
+                "ink_float_f32"
+            };
+            self.grid(
+                kernel,
+                (w.rows as usize / 8, n.div_ceil(32)),
+                8,
+                &[x, &w.data, y],
+                &[n as u32, w.cols, w.rows, start as u32],
+            );
+            return;
+        }
         let prefill = self.phase == super::Phase::Prefill;
-        if !prefill && (64..=512).contains(&w.rows) && w.cols.is_multiple_of(256) {
+        let short = (64..=512).contains(&w.rows);
+        if !prefill && short && w.cols.is_multiple_of(256) {
             let kernel = match w.kind {
                 Kind::Q8_0 => Some("short_mm8"),
                 Kind::F32 => Some("short_mm0"),
@@ -566,7 +638,7 @@ impl Pass<'_> {
         }
         if self.gpu.inkling && matches!(w.kind, Kind::Q4K | Kind::Q5K | Kind::Iq3Xxs | Kind::Iq4Xs)
         {
-            let (kernel, tile) = if w.kind == Kind::Iq4Xs && n <= 8 {
+            let (kernel, tile) = if w.kind == Kind::Iq4Xs && w.packed_head {
                 ("ink_vocab", 8)
             } else if n > 16 {
                 ("ink_dense32", 32)
@@ -605,6 +677,17 @@ impl Pass<'_> {
                 Kind::F32 => ("verify0", 8, 32),
                 Kind::Q6K if w.packed_head => ("verify_head", 8, 32),
                 Kind::Q6K => ("verify14", 8, 32),
+                Kind::BF16
+                    if self.gpu.inkling
+                        && !prefill
+                        && n <= 8
+                        && w.rows.is_multiple_of(32)
+                        && w.rows <= 4096
+                        && (start + 8) * w.cols as usize
+                            <= x.length() / self.gpu.activations.bytes() =>
+                {
+                    ("ink_bf8", 8, 32)
+                }
                 Kind::BF16 if n > 16 => ("prefill30", 32, 32),
                 Kind::BF16 => ("verify30", 8, 32),
                 _ => match n {
@@ -717,13 +800,55 @@ impl Pass<'_> {
             self.launch(w.rows as usize / channels, self.n * 8, simds);
         }
     }
+    // Group independent projections of the same batch. Each segment uses
+    // its original format and row stride, including the packed Q6 layout.
+    pub(super) fn ink_attention_projections(
+        &self,
+        weights: [&Linear; 5],
+        inputs: [&Buffer; 3],
+        b: &super::inkling::Work,
+    ) {
+        let [q, k, v, gate, sink] = weights;
+        let [qx, kx, vx] = inputs;
+        // 96 Q, 32 K, 32 V, 96 gate tiles plus the partial sink tile.
+        let widths = [3072, 1024, 1024, 3072, 24];
+        if self.phase == super::Phase::Decode
+            && self.n <= 8
+            && weights.iter().all(|w| w.planes.is_none())
+            && weights.map(|w| w.rows) == widths
+            && weights.iter().all(|w| w.cols == 2304 && w.offset == 0)
+            && sink.kind == Kind::BF16
+            && weights[..4].iter().all(|w| {
+                matches!(w.kind, Kind::Q8_0 | Kind::Q4K | Kind::Q5K | Kind::Iq3Xxs)
+                    || w.kind == Kind::Q6K && w.packed_head
+            })
+        {
+            let args = weights.map(|w| [w.cols, w.rows, w.stride, w.kind as u32, 0, self.n as u32]);
+            self.grid(
+                "ink_qkvg",
+                (257, 1),
+                4,
+                &[
+                    &q.data, &k.data, &v.data, &gate.data, qx, kx, vx, &b.q, &b.k, &b.v, &b.gate,
+                    &sink.data, &b.sink,
+                ],
+                args.as_flattened(),
+            );
+        } else {
+            self.mul(q, qx, &b.q);
+            self.mul(k, kx, &b.k);
+            self.mul(v, vx, &b.v);
+            self.mul(gate, qx, &b.gate);
+            self.mul(sink, qx, &b.sink);
+        }
+    }
     // Match prefill reductions even when a checkpoint leaves a short
     // last chunk. Decode keeps the same order at every speculative width.
     pub(super) fn ink_group(&self) -> u32 {
         if self.phase == super::Phase::Prefill {
             32
         } else if self.n > 1 {
-            2
+            4
         } else {
             1
         }

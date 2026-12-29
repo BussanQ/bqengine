@@ -2,7 +2,9 @@
 
 更新日期：2026-12-29 · [技术方案与版本计划](./BQEngine-技术方案-v1.0.md) · [运行说明](../README.md)
 
-**当前仍为实验版本，V0.4 和 V0.5 未通过发布验收。** 最新任务是[Inkling-2-Mini 性能对照](#inkling-2-mini-性能对照)，使用更小的 UD-IQ1_S 和配套 BF16 DFlash2。下方 Qwen4 的对照记录独立保留。
+**V1.0 仅验收底层推理引擎。** 版本计划从 V0.8 直接进入 V1.0。交付范围包括 Rust 推理库和本地 CLI。宿主程序负责界面、网络服务、安装和更新。
+
+**当前仍为实验版本，V0.4 和 V0.5 未通过发布验收。** [Inkling-2-Mini 直接采用 Splash 内核](#inkling-2-mini-直接采用-splash-内核)后，固定候选树的主模型验证用时 41.74 ms/轮，Splash 为 41.90 ms/轮。512 代码冷请求 auto 的客户端每轮时间从上一版的 66.67 降至 44.72 ms，解码从 59.06 提升至 117.40 tok/s。同期 Splash 1.9.3 为 42.72 ms 和 92.17 tok/s。两端生成的文本与轮数不同。
 
 前期以本机 `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` 双分片及本地 BF16 DFlash2 先行对照。Splash 已按授权由 Homebrew 从 1.9.2 升级至 **1.9.3**，`splash --version` 与真实 `splash serve --offline` 已验证；`/v1/completions` 接受 token 数组，`/v1/chat/completions` 答出 `2`。Hub 默认分支离线解析失败，使用 `--model-dir` 和 `--draft-model` 指定同一组本地文件。草稿目录标记为 RadixArk，需区分文件一致与仓库来源。原方案 UD-Q4_K_M、MLX 4bit 矩阵不由 XL 结果替代。
 
@@ -11,12 +13,145 @@
 | V0.1 | 读取真实权重并对照核心算子性能 | XL 真实注意力与 MoE 的 CPU / Metal 对照通过；Splash 对照待测 |
 | V0.2 | Qwen4 原生完整文本生成 | 40 层已接入，单轮模板及短句已对照，逐层精度仍待查 |
 | V0.3 | DFlash2 自动匹配、并行验证、无损生成 | 已实现本地配对、树验证、拒绝回滚，持续扩充回归 |
-| V0.4 | 同配置单请求速度达到或超过 Splash | 已对齐 BF16 投影输入，继续优化专家和验证开销 |
-| V0.5 | 长上下文和缓存性能达标 | 分段读取、页共享、损坏回退及 128K 追加已验证，已完成 6 组同构建对照，热缓存首 token 领先，完整耗时仍落后 |
+| V0.4 | 同配置单请求速度达到或超过 Splash | Inkling 固定 8 行验证与 Splash 持平。512 代码冷请求解码领先，auto 首 token 慢约 9 ms。Qwen4 需独立优化和验收 |
+| V0.5 | 长上下文和缓存性能达标 | Qwen4 分段读取、页共享、损坏回退及 128K 追加已验证。Inkling 已验证窗口复用、缓存损坏回退、8K 长提示和 SSD 重启。长提示预填充仍需优化 |
+| V0.6 | 并发调度、推理 API、工具调用与结构化输出 | 待完成并发调度、流式取消、协议格式适配和多并发吞吐验收 |
+| V0.7 | 扩展模型家族与量化格式 | 已适配 Qwen4 和 Inkling-2-Mini 的部分 GGUF 权重，其他模型与量化待扩展 |
+| V0.8 | 多模态推理 | 图片、PDF、视频输入与对应模型能力待实现和验证 |
+| V1.0 | 推理库可独立集成，各场景性能和质量达标 | 待 V0.1 至 V0.8 的引擎能力齐备后，按[性能验收标准](./BQEngine-技术方案-v1.0.md#六性能验收标准)逐项验收 |
+
+## Inkling-2-Mini 直接采用 Splash 内核
+
+**固定每轮候选后，主模型的 GPU 验证耗时比初始版缩短 55.6%。** 512 代码冷请求的 `auto` 在三次 BQEngine 构建上分别为 93.12、66.67、44.72 ms/轮。本次 Splash 为 42.72 ms/轮。切到 `all` 后，本版 BQEngine 与 Splash 分别为 45.25 和 45.39 ms/轮。这里的每轮耗时包含草稿、主模型验证、回滚、收尾与客户端传输。
+
+为隔离验证耗时，从 Splash 采集 12 轮完整的 8 行候选树，在三个 BQEngine 构建上重放相同的输入、父节点和提交路径。主模型每轮 GPU 时间从初始版的 94.06 ms 降至上一版的 67.33 ms，本次进一步降至 **41.74 ms**，同一工作量下 Splash 为 **41.90 ms/轮**，差距约 0.4%，小于逐次波动。该实验固定了后续历史，不用于计算生成速度。见[固定候选树的记录和方法](../benchmarks/results/2026-12-29/inkling-iq1-s-splash-tiles/diagnostics/README.md#固定候选树后测主模型)。
+
+### 使用的实现
+
+在 [原始 GGUF 和草稿文件](#文件与配置)上，直接移植 [Splash 1.9.3 源码](https://github.com/incoai/splash/tree/0f6074d4fb75d46f692ba410fe993916ae7b6cec/runtime/metal/kernels)。[上版计时](../benchmarks/results/2026-12-29/inkling-iq1-s-optimized/diagnostics/README.md#用相同的-metal-时间戳复核差距)里，前 12 个完整八行周期每次层访问平均命中 27.41 / 27.25 个不同专家，专家计算却要 36.90 / 26.06 ms/轮，注意力相关计算要 18.76 / 10.73 ms/轮。专家数量接近，主要差在权重排布、矩阵计算和中间结果的处理。只合并旧内核的派发没有解决问题。
+
+- 主模型按 64 个输出通道重排量化码。解码使用寄存器分块、分段归约和合并投影。专家按行数选择列计算或矩阵分块，一次派发串联 gate/up、激活与 down。预填充每批最多 2048 个 token，长提示下每个专家最多同时处理 48 行。
+- 还移植了相对注意力、消息门、卷积、归一化、候选树排序及共享采样噪声。预填充的残差短卷积按 16 行和 4 个通道分块，写回最后 3 行历史。DFlash2 草稿文件保持 BF16，加载时将投影矩阵压为 AF4G64，和上游的本模型加载方案一致。
+- BQEngine 独立管理环形 KV、缓存和请求。固定单请求的候选成本曲线，在专家行数改变时保持乘加顺序。完整差异、许可证和使用条件见[移植说明](../kernels/inkling/splash/README.md)，定位过程见[分段计时与逐层核对](../benchmarks/results/2026-12-29/inkling-iq1-s-splash-tiles/diagnostics/README.md)。
+
+### 单请求性能
+
+同一台 Apple M4 Pro，16 GiB Metal 预算，BF16 激活、BF16 KV、FP32 状态选项。BQEngine Release 的 SHA-256 为 `4a5bebdaea4149a9d4d8e0db17c44a7f13d6d1aa8b088e47d2a204bedb4322d4`。每组 3 对预热和 10 对正式请求，时间取中位数。每对先运行 BQEngine，再运行 Splash。两边使用本地同一份文件，每次重新启动进程并用独立短提示预热。冷请求表示被测前缀未命中，计时不含引擎启动、加载和首次编译。BQEngine 通过标准输入输出返回确认 ID，Splash 通过本机 SSE 返回文本。百分比根据未舍入的数值计算，耗时变化为负表示 BQEngine 用时更少。
+
+| 场景及原始记录 | 客户端每轮 ms，上一版 / 移植后 / Splash | 解码 tok/s，上一版 / 移植后 / Splash | 解码相对 Splash | 总耗时 ms，移植后 / Splash | 总耗时相对 Splash |
+|---|---:|---:|---:|---:|---:|
+| [代码 512 → 64 冷 auto](../benchmarks/results/2026-12-29/inkling-iq1-s-splash-tiles/code-512-auto-cold.jsonl) | 66.67 / 44.72 / 42.72 | 59.06 / 117.40 / 92.17 | +27.4% | 1537.52 / 1675.33 | -8.2% |
+| [代码 512 → 64 冷 all](../benchmarks/results/2026-12-29/inkling-iq1-s-splash-tiles/code-512-all-cold.jsonl) | 72.88 / 45.25 / 45.39 | 54.03 / 116.02 / 99.13 | +17.0% | 1487.99 / 1580.73 | -5.9% |
+| [代码 512 → 256 冷 auto](../benchmarks/results/2026-12-29/inkling-iq1-s-splash-tiles/code-512-auto-cold-256.jsonl) | 72.93 / 46.18 / 44.60 | 68.56 / 134.68 / 121.30 | +11.0% | 2844.71 / 3056.91 | -6.9% |
+| [中文采样 512 → 64 冷 auto](../benchmarks/results/2026-12-29/inkling-iq1-s-splash-tiles/zh-512-auto-cold-sampled.jsonl) | 62.62 / 47.23 / 43.90 | 38.70 / 111.15 / 84.41 | +31.7% | 1516.65 / 1692.63 | -10.4% |
+| [代码 512 → 64 RAM all](../benchmarks/results/2026-12-29/inkling-iq1-s-splash-tiles/code-512-all-hot.jsonl) | 72.58 / 45.15 / 45.80 | 54.25 / 116.28 / 114.63 | +1.4% | 542.08 / 680.08 | -20.3% |
+| [代码 8192 → 64 冷 all](../benchmarks/results/2026-12-29/inkling-iq1-s-splash-tiles/code-8192-all-cold.jsonl) | 87.74 / 49.55 / 48.04 | 51.29 / 84.77 / 81.96 | +3.4% | 15678.46 / 15670.66 | +0.05% |
+| [代码 8192 → 64 SSD all](../benchmarks/results/2026-12-29/inkling-iq1-s-splash-tiles/code-8192-all-ssd.jsonl) | 87.23 / 49.27 / 47.97 | 51.58 / 85.25 / 82.08 | +3.9% | 882.36 / 998.82 | -11.7% |
+
+### 验证量和输出
+
+两项并列的数据顺序为 **BQEngine / Splash**。周期、接受和提议数均为引擎自报值的中位数。各自统计边界有区别。不同文本数按正式轮完整文本摘要去重，最后一列按相同轮次配对。
+
+| 场景 | 轮数 | 接受数 | 提议数 | 不同文本数 | 两端全文相同 |
+|---|---:|---:|---:|---:|---:|
+| 代码 512 → 64 冷 auto | 12 / 16 | 51 / 47 | 70 / 92.5 | 1 / 1 | 0/10 |
+| 代码 512 → 64 冷 all | 12 / 14 | 51 / 49 | 78 / 92 | 1 / 1 | 0/10 |
+| 代码 512 → 256 冷 auto | 41 / 47 | 213 / 209 | 269 / 299 | 1 / 4 | 0/10 |
+| 中文采样 512 → 64 冷 auto | 12 / 17 | 51 / 47 | 78 / 101 | 1 / 1 | 0/10 |
+| 代码 512 → 64 RAM all | 12 / 12 | 51 / 52 | 78 / 79 | 1 / 1 | 10/10 |
+| 代码 8192 → 64 冷 all | 15 / 16 | 47 / 48 | 98 / 100 | 1 / 1 | 0/10 |
+| 代码 8192 → 64 SSD all | 15 / 16 | 47 / 48 | 98 / 100 | 1 / 1 | 0/10 |
+
+- 512 代码冷请求的 `auto` 里，BQEngine 生成动态规划的实现，Splash 生成另一种解法。BQEngine 少用了 4 轮，总耗时缩短 8.2%，解码快 27.4%。[与各自正式输出一致的路由记录](../benchmarks/results/2026-12-29/inkling-iq1-s-splash-tiles/diagnostics/README.md#自然生成时的专家工作量)中，平均每次层访问命中 25.35 / 23.80 个不同专家，整个回答的专家调用数分别为 14,601 和 18,280。BQEngine 每轮平均访问的不同专家更多，生成完整回答的专家调用总数却少了 20.1%。
+- 对同一代码请求，Splash 默认专家内核在第 3 个 token 与移植版发生分歧。只用 Splash 自带的调试开关固定专家矩阵计算后，`all` 的 64 个输出 ID 与 BQEngine 全部相同，轮数也从 14 降到 12。见[候选与归约对照](../benchmarks/results/2026-12-29/inkling-iq1-s-splash-tiles/diagnostics/README.md#为什么同一模型会生成不同的代码)。这个开关未用于正式计时。
+- RAM 热请求的 10 对全文全部相同，两端均为 12 轮。BQEngine 复用 512 个输入，Splash 复用 480 个。首 token 的差距解释了总耗时优势的大部分。
+- 中文采样使用温度 0.65、种子 71。BQEngine 生成的多条观测记录有较多重复片段。两端每轮耗时相差 3.33 ms，BQEngine 少用了 5 轮。
+
+### 延迟和资源
+
+每组仅 10 个正式样本，按最近秩法得到的 P95 正好是最长的一次。
+
+| 场景 | 首 token 中位数 ms | 首 token P95 ms | 总耗时 P95 ms | 引擎峰值中位数 GiB |
+|---|---:|---:|---:|---:|
+| 代码 512 → 64 冷 auto | 1000.40 / 991.01 | 1007.31 / 1003.44 | 1550.71 / 1687.92 | 8.55 / 8.52 |
+| 代码 512 → 64 冷 all | 944.80 / 944.80 | 945.21 / 946.24 | 1489.47 / 1582.61 | 8.55 / 8.52 |
+| 代码 512 → 256 冷 auto | 947.77 / 945.63 | 977.28 / 961.87 | 2876.26 / 3329.35 | 8.55 / 8.52 |
+| 中文采样 512 → 64 冷 auto | 949.49 / 946.57 | 953.23 / 948.02 | 1518.82 / 1697.51 | 8.55 / 8.52 |
+| 代码 512 → 64 RAM all | 0.30 / 131.00 | 0.33 / 134.36 | 546.38 / 683.19 | 8.55 / 8.52 |
+| 代码 8192 → 64 冷 all | 14934.61 / 14901.81 | 14936.95 / 14932.85 | 15679.63 / 15699.95 | 8.58 / 9.04 |
+| 代码 8192 → 64 SSD all | 143.35 / 231.60 | 145.49 / 238.16 | 884.57 / 1009.71 | 8.58 / 8.63 |
+
+8K 冷请求中，BQEngine 首 token 比上一版缩短 45.3%，与本次 Splash 相比多用 32.8 ms，整次请求多用 7.8 ms。冷请求的总耗时中位数相差 0.05%。SSD 重启后，两端分别复用 8192 和 8160 个输入 token。缓存命中缩短了首 token 时间，其中既有恢复实现的影响，也有复用长度的差异。各引擎的峰值计数方式见[测量口径](../README.md#生成回归和独立对照)。两版预填充实现的对比见 [8192 输入的分段计时](../benchmarks/results/2026-12-29/inkling-iq1-s-splash-tiles/diagnostics/README.md#8192-输入的预填充)。
+
+### 一致性和质量
+
+- 同一构建通过 20 项 Release 模块测试，10 项普通 Metal 调试层测试和 8 项着色器验证测试。三组范围有重叠。相对注意力内核按阶段分配线程组内存，详见[内核说明](../kernels/inkling/splash/README.md#线程组内存)。
+- 以本次构建关闭草稿为参考，在 [512 与缓存](../benchmarks/results/2026-12-29/inkling-iq1-s-splash-tiles/verify-code-512.txt)、[连续 256 输出](../benchmarks/results/2026-12-29/inkling-iq1-s-splash-tiles/verify-code-512-256.txt)、[中文采样](../benchmarks/results/2026-12-29/inkling-iq1-s-splash-tiles/verify-sample-512.txt)、[8192 输入](../benchmarks/results/2026-12-29/inkling-iq1-s-splash-tiles/verify-code-8192.txt) 和 [FP32 原路径](../benchmarks/results/2026-12-29/inkling-iq1-s-splash-tiles/verify-en-fp32.txt)中，`auto`、`all` 共核对 1344 个 token 的 ID 和五位小数 logit，全部一致。另测了 [2050 输入及追加的损坏恢复](../benchmarks/results/2026-12-29/inkling-iq1-s-splash-tiles/verify-restart-2050.txt)和[两条内核路径的 SSD 隔离](../benchmarks/results/2026-12-29/inkling-iq1-s-splash-tiles/diagnostics/cache-isolation.json)。
+- [12 道短答](../benchmarks/results/2026-12-29/inkling-iq1-s-splash-tiles/quality-all.json)中，BQEngine、关闭草稿的 BQEngine 和 Splash 都答对 8 道。BQEngine 开关草稿的 161 个输出 ID 全部一致。题集只覆盖中英文、代码和数学的小样本，不能据此推断所有任务的质量。
+- [同一主模型单独开关 DFlash2](../benchmarks/results/2026-12-29/inkling-iq1-s-splash-tiles/diagnostics/draft-gain.json)，512 代码冷请求解码由 47.84 提至 119.71 tok/s，为原来的 2.50 倍。10 对正式请求的 640 个确认 ID 和对应文本一致。
+- 同一份权重在新旧 BQEngine 及 Splash 上可能生成不同文本。对比上一版时，输入和精度选项相同，内部投影、归约和采样方式有变化。分块路径可用 `--activations bf16 --kv-format bf16 --inkling-kernels tiled` 指定，原路径可用 `--inkling-kernels standard` 指定。复核命令见 [README](../README.md#inkling-2-mini-ud-iq1_s)。
+
+## Inkling-2-Mini 单轮优化
+
+本节是移植前最后一版的记录。以下“新版”均指保留 BF16 草稿投影的构建 1804d05cc962。
+
+固定 [UD-IQ1_S 主模型、incoai BF16 DFlash2 和本机配置](#文件与配置)。新 Release 的 SHA-256 为 `1804d05cc962340977a449c0cd627860bd9646206fad77b3112b926c8baf69a6`，对照上一轮 `e321dd72b1cf`。两次测试的输入 ID、短提示、模型文件、上下文、采样、投影输入与 KV 精度、内存上限和客户端计时方式相同。每次都重新运行 Splash 1.9.3。
+
+### 单轮时间花在哪里
+
+以 512 代码输入、64 个确认输出、冷缓存 auto 为例。原始的 93.12 / 42.27 ms 是两端首 token 到结束的客户端时间除以各自报告的周期数，再取 10 次中位数。它包含草稿预测、主模型验证、回滚、收尾和传输。两端均为 16 轮，接受 47 个草稿 token，验证的候选及内部计算量仍有区别。
+
+- BQEngine 旧构建的 [Metal 计时](../benchmarks/results/2026-12-29/inkling-iq1-s-optimized/diagnostics/bq-before-auto.json)显示，目标验证和草稿 KV 注入每轮占约 80.18 ms GPU 时间，草稿预测约 9.68 ms，命令编码合计约 0.37 ms。增加两次相同的投影派发，按相邻对照估算，专家 gate/up 和 down 分别为 24.85 和 11.21 ms，是最大的一组开销。其余热点包括注意力投影、残差混合、归一化和两次词表投影。
+- 在与本机安装包提交号一致的源码上编译 Splash 官方 `decode-profile`。同一组输入的 [auto](../benchmarks/results/2026-12-29/inkling-iq1-s-optimized/diagnostics/splash-auto.txt) 和 [all](../benchmarks/results/2026-12-29/inkling-iq1-s-optimized/diagnostics/splash-all.txt) 实际 GPU 时间均值分别为 41.42 和 45.50 ms。Splash 每轮一次逻辑提交，[底层分段提交](../benchmarks/results/2026-12-29/inkling-iq1-s-optimized/diagnostics/README.md#提交和执行的区别)并可提前运行下一轮草稿。专家层把 gate/up、激活和 down 串在一次派发中，也合并多路投影。BQEngine 分别提交草稿与目标命令，旧版还需单独派发各路注意力投影，同一专家最多只复用两个槽位。
+- 两端从相同的 BF16 草稿文件加载。Splash 的加载器将草稿中的投影矩阵压成每 64 个权重一组的 4 位格式。BQEngine 保留 BF16。临时构建模拟该 4 位路径时，512 冷 auto 提议数由 77 增到 85，接受数仍为 47，64 和 256 输出未见一致的速度收益，未采用此路径。
+
+新版的 [auto 计时](../benchmarks/results/2026-12-29/inkling-iq1-s-optimized/diagnostics/bq-after-auto.json)中，主模型验证和草稿 KV 注入的 GPU 时间由 80.18 降至 57.85 ms，草稿由 9.68 降至 7.79 ms。两条命令以外的处理仅约 0.11 ms。新旧 BQEngine 验证行数逐轮相同。正式冷测仍比 Splash 多 24.60 ms/轮，优先定位两端在 GPU 上执行的具体工作。
+
+参考上游源码还测试了[两种专家串联实现](../benchmarks/results/2026-12-29/inkling-iq1-s-optimized/diagnostics/README.md#专家融合的对照实验)。保留 BQEngine 权重布局和数值计算后，合并 gate/up 与激活没有带来稳定改善。把 down 也串在同一次派发里，两个版本分别用了 101.26 和 95.01 ms/轮，分步对照约 66.1 ms。减少派发的收益会受到权重排布、线程组划分和同步成本影响。正式构建保留分步路径。
+
+详细口径、源码行号和上游工具复现命令见[单轮耗时诊断](../benchmarks/results/2026-12-29/inkling-iq1-s-optimized/diagnostics/README.md)。两边逐内核计时手段不同，单项估计受缓存及派发拆分影响，不能相加或跨引擎直接相减。
+
+### 本轮保留的优化
+
+1. MoE 验证时最多四个槽位共用权重与查表。三个或四个槽位时分两次处理输出通道，保持单步归约顺序。最初的四路实现虽然生成文字相同，IQ2_XS 的 logit 出现偏差，已修正。八路分组没有稳定收益。
+2. 合并 Q、K、V、门控和注意力 sink 五个独立投影，保留各自的输入、量化格式和输出步长。滑窗层复用公共残差，完整注意力仍按三套查询分别计算。KV 连续区间分组预取，在环形边界、相对偏置边界和分支处切换索引。
+3. IQ2_XXS 和 IQ2_XS 预先展开符号位，Q2_0 精确恢复两位小整数后按 FP32 缩放。IQ4_XS 词表头加载时重排原量化码，主模型和草稿复用相同布局。部分 BF16 草稿投影改用 SIMD 寄存器分块。归一化分批加载，门控将多个输出分配给不同线程。
+
+### 优化后实测
+
+每个场景分别预热 3 对、正式测量 10 对。下表三项依次为 **旧版 BQEngine / 新版 BQEngine / 本轮 Splash**，均为中位数。变化百分比按新旧 BQEngine 未舍入的中位数计算，负的耗时变化表示用时减少。
+
+| 场景和原始记录 | 每轮 (ms) | 解码 (tok/s) | 解码变化 | 总耗时 (ms) | 耗时变化 |
+|---|---:|---:|---:|---:|---:|
+| [代码 512 → 64 冷 auto](../benchmarks/results/2026-12-29/inkling-iq1-s-optimized/code-512-auto-cold.jsonl) | 93.12 / 66.67 / 42.07 | 42.29 / 59.06 / 93.59 | +39.7% | 3025.53 / 2524.43 / 1645.16 | -16.6% |
+| [代码 512 → 64 冷 all](../benchmarks/results/2026-12-29/inkling-iq1-s-optimized/code-512-all-cold.jsonl) | 101.23 / 72.88 / 45.45 | 38.90 / 54.03 / 99.01 | +38.9% | 3089.95 / 2596.72 / 1584.12 | -16.0% |
+| [代码 512 → 256 冷 auto](../benchmarks/results/2026-12-29/inkling-iq1-s-optimized/code-512-auto-cold-256.jsonl) | 101.42 / 72.93 / 44.68 | 49.30 / 68.56 / 121.32 | +39.1% | 6652.22 / 5114.38 / 3047.14 | -23.1% |
+| [中文采样 512 → 64 冷 auto](../benchmarks/results/2026-12-29/inkling-iq1-s-optimized/zh-512-auto-cold-sampled.jsonl) | 87.77 / 62.62 / 44.04 | 27.61 / 38.70 / 84.14 | +40.2% | 3756.27 / 3025.44 / 1694.37 | -19.5% |
+| [代码 512 → 64 RAM all](../benchmarks/results/2026-12-29/inkling-iq1-s-optimized/code-512-all-hot.jsonl) | 101.16 / 72.58 / 45.97 | 38.92 / 54.25 / 114.21 | +39.4% | 1618.85 / 1161.54 / 682.35 | -28.2% |
+| [代码 8192 → 64 冷 all](../benchmarks/results/2026-12-29/inkling-iq1-s-optimized/code-8192-all-cold.jsonl) | 122.12 / 87.74 / 48.04 | 36.85 / 51.29 / 81.97 | +39.2% | 33687.65 / 28548.53 / 15669.38 | -15.3% |
+| [代码 8192 → 64 重启 SSD all](../benchmarks/results/2026-12-29/inkling-iq1-s-optimized/code-8192-all-ssd.jsonl) | 122.44 / 87.23 / 48.00 | 36.75 / 51.58 / 82.03 | +40.4% | 1857.89 / 1365.15 / 999.80 | -26.5% |
+
+下表两项依次为 **新版 BQEngine / 本轮 Splash**。除 P95 外使用中位数。最后一列为两个引擎之间的完整文本一致次数。
+
+| 场景 | 首 token (ms) | 首 token P95 (ms) | 总耗时 P95 (ms) | 周期数 | 接受 token | 引擎峰值 (GiB) | 文本一致 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 代码 512 → 64 冷 auto | 1455.43 / 972.74 | 1476.92 / 986.05 | 2545.04 / 1663.59 | 16 / 16 | 47 / 47 | 8.66 / 8.52 | 0/10 |
+| 代码 512 → 64 冷 all | 1430.12 / 947.44 | 1473.98 / 975.57 | 2681.20 / 1628.35 | 16 / 14 | 47 / 49 | 8.66 / 8.52 | 10/10 |
+| 代码 512 → 256 冷 auto | 1394.73 / 944.75 | 1409.25 / 945.34 | 5131.64 / 3216.40 | 51 / 47 | 203 / 209 | 8.66 / 8.52 | 0/10 |
+| 中文采样 512 → 64 冷 auto | 1397.43 / 945.72 | 1401.10 / 946.81 | 3032.22 / 1700.18 | 26 / 17 | 36 / 47 | 8.66 / 8.52 | 0/10 |
+| 代码 512 → 64 RAM all | 0.28 / 130.68 | 0.45 / 131.10 | 1164.26 / 684.46 | 16 / 12 | 47 / 52 | 8.66 / 8.52 | 0/10 |
+| 代码 8192 → 64 冷 all | 27319.88 / 14900.72 | 27360.90 / 14936.29 | 28589.65 / 15708.46 | 14 / 16 | 49 / 48 | 8.69 / 9.04 | 0/10 |
+| 代码 8192 → 64 重启 SSD all | 144.51 / 231.63 | 145.22 / 232.39 | 1381.25 / 1002.94 | 14 / 16 | 49 / 48 | 8.69 / 8.63 | 0/10 |
+
+### 上一版优化后的复核
+
+- [基准记录](../benchmarks/results/2026-12-29/inkling-iq1-s-optimized/)中的 70 次正式请求，新旧 BQEngine 的输出文本、周期、提议和接受数量全部相同。计入预热为 91/91。两个版本的引擎峰值相差 1 MiB。
+- 将旧二进制作为目标模型参考，核对 [512 与缓存](../benchmarks/results/2026-12-29/inkling-iq1-s-optimized/verify-code-512.txt)、[256 输出](../benchmarks/results/2026-12-29/inkling-iq1-s-optimized/verify-code-512-256.txt)、[中文采样](../benchmarks/results/2026-12-29/inkling-iq1-s-optimized/verify-sample-512.txt)、[8192 输入](../benchmarks/results/2026-12-29/inkling-iq1-s-optimized/verify-code-8192.txt)和 [FP32](../benchmarks/results/2026-12-29/inkling-iq1-s-optimized/verify-en-fp32.txt)。auto 与 all 共 1344 个 token 的 ID 和五位小数 logit 一致。[12 道短答](../benchmarks/results/2026-12-29/inkling-iq1-s-optimized/quality-all.json)中，BQEngine 和 Splash 各对 8 道，BQEngine 新旧版本 223 个输出 ID 相同。
+- 上一版的 [DFlash2 单独对照](../benchmarks/results/2026-12-29/inkling-iq1-s-optimized/diagnostics/draft-gain.json)中，512 代码冷请求解码由 27.07 提至 58.89 tok/s，约 2.18 倍。[相同 GPU 时间戳口径的复核](../benchmarks/results/2026-12-29/inkling-iq1-s-optimized/diagnostics/README.md#用相同的-metal-时间戳复核差距)进一步定位了专家和注意力的差距。
 
 ## Inkling-2-Mini 性能对照
 
-本轮按用户确认的 `Inkling-2-Mini UD-IQ1_S` 与独立 BF16 DFlash2 进行单请求测试。采用 Rust + Metal 原生推理。Splash 只作为独立对照端，外部参考实现只用于校验。主模型和草稿合计 8.75 GB，未下载其他量化的 Inkling 主模型。
+以下保留优化前的单请求数据，使用 `Inkling-2-Mini UD-IQ1_S` 与独立 BF16 DFlash2。采用 Rust + Metal 原生推理。Splash 只作为独立对照端，外部参考实现只用于校验。主模型和草稿合计 8.75 GB，未下载其他量化的 Inkling 主模型。
 
 ### 文件与配置
 
@@ -27,10 +162,12 @@
 | [草稿 config.json](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2/blob/4f9088ea66c21f2b99ed657d1941c306b03e84d2/config.json) | 1311 | `d094e435eb939e01fca6297f637c5af35e3da4b552f8e1ab0a181cd278a1cefa` |
 
 - Apple M4 Pro，16 核 GPU，64 GiB 统一内存，macOS 27.2.1。Release 二进制 SHA-256 为 `e321dd72b1cfaf0d5b15b5bdae035fe56059fdb5921b28c4cc704541a3a714e4`。Splash 1.9.3 以离线、本地文件、单并发、`--weights original` 启动。两端指定同一份 BF16 草稿、BF16 投影输入与 KV，配置内存上限 16384 MiB。BQEngine 保留 FP32 累加、残差和卷积历史。内部布局可能不同，草稿文件大小和驻留计数分开看。
-- 单请求交替运行。每场景预热 3 对、正式 10 对，使用相同的原始输入 ID，512 和 8192 输入的上下文上限分别为 8192 和 9216。客户端分别通过进程管道和本机回环 SSE 计时。排除模型加载、短提示预热、缓存建立与进程重启，仅计算已确认的 64 个输出。固定种子的中文采样用温度 0.65、种子 71，其余场景为贪心。两端采样器的随机数序列可以不同。
+- 单请求交替运行。每场景预热 3 对、正式 10 对，使用相同的原始输入 ID，512 和 8192 输入的上下文上限分别为 8192 和 9216。客户端分别通过进程管道和本机回环 SSE 计时。排除模型加载、短提示预热、缓存建立与进程重启，仅计算已确认的 64 或 256 个输出。固定种子的中文采样用温度 0.65、种子 71，其余场景为贪心。两端采样器的随机数序列可以不同。
 - 全部场景分别统计。下表为 **BQEngine / Splash**，首 token 与总耗时单位为 ms，吞吐单位为 tok/s，除 P95 外均为中位数。缓存命中量不同，省略命中场景的预填吞吐比。原始 JSONL 同时保存文本、缓存来源、逐轮耗时、内存计数、样本标准差与 P95。
 
 ### Inkling 测量结果
+
+以下两表记录生成 64 个 token 的 6 组对照。
 
 | 场景与原始数据 | 复用 token | 首 token | 首 token P95 | 预填 | 解码 | 总耗时 | 总耗时 P95 |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -38,6 +175,8 @@
 | [代码 512 冷 all](../benchmarks/results/2026-12-29/inkling-iq1-s/code-512-all-cold.jsonl) | 0 / 0 | 1469.42 / 939.85 | 1471.52 / 941.77 | 348.44 / 544.77 | 38.90 / 98.56 | 3089.95 / 1578.82 | 3096.43 / 1580.96 |
 | [代码 512 RAM all](../benchmarks/results/2026-12-29/inkling-iq1-s/code-512-all-hot.jsonl) | 512 / 480 | 0.26 / 131.47 | 0.28 / 132.08 | — | 38.92 / 113.65 | 1618.85 / 685.78 | 1624.87 / 688.00 |
 | [中文 512 冷 auto 采样](../benchmarks/results/2026-12-29/inkling-iq1-s/zh-512-auto-cold-sampled.jsonl) | 0 / 0 | 1471.07 / 942.49 | 1491.02 / 953.50 | 348.05 / 543.24 | 27.61 / 83.74 | 3756.27 / 1695.36 | 3780.03 / 1708.63 |
+| [代码 8192 冷 all](../benchmarks/results/2026-12-29/inkling-iq1-s/code-8192-all-cold.jsonl) | 0 / 0 | 31977.71 / 14796.15 | 32109.85 / 14870.83 | 256.18 / 553.66 | 36.85 / 81.55 | 33687.65 / 15567.66 | 33827.08 / 15644.98 |
+| [代码 8192 重启 SSD all](../benchmarks/results/2026-12-29/inkling-iq1-s/code-8192-all-ssd.jsonl) | 8192 / 8160 | 143.60 / 244.92 | 145.34 / 248.88 | — | 36.75 / 81.85 | 1857.89 / 1015.29 | 1863.01 / 1020.89 |
 
 周期和接受量均来自各自引擎。每周期时间按每条请求首 token 到结束的客户端间隔除以周期数，再取中位数，包含收尾和传输。内存峰值单位为 GiB，分别使用引擎计数和 Darwin 单个进程的最大物理占用。BQEngine 将 6529351680 字节的专家栈绑定到只读文件页，已计入 Metal 预算，进程物理占用可能排除这些页。
 
@@ -47,6 +186,31 @@
 | 代码 512 冷 all | 16 / 14 | 47 / 49 | 101.23 / 45.66 | 8.65 / 8.52 | 2.88 / 8.69 | 10/10 |
 | 代码 512 RAM all | 16 / 12 | 47 / 52 | 101.16 / 46.19 | 8.65 / 8.52 | 2.99 / 8.69 | 0/10 |
 | 中文 512 冷 auto 采样 | 26 / 17 | 36 / 47 | 87.77 / 44.25 | 8.65 / 8.52 | 2.86 / 8.69 | 0/10 |
+| 代码 8192 冷 all | 14 / 16 | 49 / 48 | 122.12 / 48.28 | 8.69 / 9.04 | 2.89 / 9.21 | 0/10 |
+| 代码 8192 重启 SSD all | 14 / 16 | 49 / 48 | 122.44 / 48.11 | 8.69 / 8.63 | 3.34 / 8.85 | 0/10 |
+
+### 结果解读
+
+- 代码 512 冷 auto 时，两端都用 16 个周期，接受 47 个草稿 token。BQEngine 每周期多用 50.85 ms。代码 8192 冷 all 时，总耗时相差 18.12 秒，其中首 token 耗时相差 17.18 秒。短输入优先检查每轮主模型验证与草稿计算的开销，长输入优先检查预填。
+- 代码 512 重复请求时，BQEngine 的快照已保存下一次预测，KV 仍驻留，只需导入短卷积历史。查找和恢复的中位数分别为 0.001 和 0.226 ms。Splash 仍需处理 32 个输入 token。此处的 0.26 ms 取决于精确命中和已保存的首个预测，不适用于追加输入。
+- 代码 8192 重启后，BQEngine 查找与校验约 124.33 ms，恢复约 19.29 ms。Splash 每次报告读取 439730176 字节并复用 8160 个 token。两端都没清空操作系统的文件缓存。该场景衡量进程重启后的前缀复用，无法推断物理 SSD 冷读性能。BQEngine 首 token 早约 101 ms，完成 64 个 token 仍多用约 843 ms。
+- 上述 6 组 64 token 场景内，各引擎的 10 次正式输出均可重复。只有代码 512 冷 all 的两端文本完全相同。BQEngine 的三组 512 代码输出彼此相同，两组 8192 代码输出也相同。Splash 的文本会随验证或缓存配置变化。跨引擎的文本差异需结合采样和精度单独排查，同一输入重复 10 次不能当作 10 道独立质量题。
+- 首次 8192 冷测中断，已隔离其 3 对正式样本。表中只使用重新预热 3 对后连续完成的 10 对。7 组正式测量时 Splash 均报告 `thermal=nominal`。[运行与复核命令](../README.md#inkling-2-mini-ud-iq1_s)可独立复现实验。
+
+### 代码输出延长到 256 个 token
+
+[长输出原始数据](../benchmarks/results/2026-12-29/inkling-iq1-s/code-512-auto-cold-256.jsonl)与上方 512 冷 auto 使用完全相同的输入 ID 和引擎设置。生成上限从 64 改为 256，单独预热 3 对、测量 10 对。两端每次均生成满 256 个 token。
+
+| 指标 | BQEngine 中位数 | Splash 中位数 | BQEngine P95 | Splash P95 | BQEngine 样本标准差 | Splash 样本标准差 |
+|---|---:|---:|---:|---:|---:|---:|
+| 首 token (ms) | 1477.99 | 944.94 | 1579.55 | 996.43 | 38.70 | 21.75 |
+| 预填 (tok/s) | 346.42 | 541.85 | 349.09 | 545.35 | 8.62 | 11.96 |
+| 解码 (tok/s) | 49.30 | 118.99 | 49.51 | 121.78 | 0.10 | 6.20 |
+| 总耗时 (ms) | 6652.22 | 3106.32 | 6763.38 | 3432.21 | 44.18 | 137.50 |
+
+按 BQEngine / Splash 顺序，验证周期中位数为 51 / 48，接受 token 数为 203 / 207.5，平均每周期耗时的中位数为 101.42 / 44.66 ms，引擎内存峰值中位数为 8.65 / 8.52 GiB。BQEngine 的解码速度为 Splash 的 41.4%，总耗时为 2.14 倍。
+
+10 对文本均有跨引擎差异。BQEngine 10 次续写相同，均以此前 64 个 token 的文本开头。Splash 出现 5 种文本，其中 4 次以此前的短输出开头，验证轮数从 47 到 54。解码吞吐比较包含生成内容的影响。由此不能把两组吞吐变化单独归因于输出长度。
 
 ### BQEngine 内部的 DFlash2 收益
 
@@ -65,13 +229,17 @@
 
 这组短答案使用相同模板和正文起始 ID `[200001, 200004]`，贪心、all、上限 64。原因是模型在最低思考设置下仍可能先输出独立思考段，而两端的原始补全接口处理控制标记的方式不同。仅去掉末尾的消息结束标记和首尾空白，截断一律判错。此检查只反映定向短答案，不能推断默认对话或开放式续写质量。
 
-- [x] 读取 `inkling2_loop` GGUF，支持 o200k 边界、原词表和单轮模板。6 条多语言提示的原文 83 个 ID、套用模板后 161 个 ID 均与独立分词参考一致。24 组权重中间的 12 层复用 3 次，总计 48 次计算，KV 和卷积历史按实际计算次序隔离。结构参见[原模型说明](https://huggingface.co/thinkingmachines/Inkling-2-Mini)。
-- [x] 新增 IQ1_S、IQ2_XXS、IQ2_XS、IQ2_S、IQ3_XXS、IQ4_XS、Q2_0 和 NVFP4 的 CPU 参考和 Metal 投影。使用[有来源和许可说明的 IQ 码本](../crates/bq-ops/grids/README.md)。专家按文件中可选的缩放张量计算。小批验证合并同一专家的两次请求，每个 SIMD 同算 4 个通道，预填按 512 行分块。
+- [x] 读取 `inkling2_loop` GGUF，支持 o200k 边界、原词表和单轮模板。[6 条多语言分词复核](../benchmarks/results/2026-12-29/inkling-iq1-s/diagnostics/tokenizer.txt)中，原文 83 个 ID、套用模板后 161 个 ID 均与独立参考一致。24 组权重中间的 12 层复用 3 次，总计 48 次计算，KV 和卷积历史按实际计算次序隔离。结构参见[原模型说明](https://huggingface.co/thinkingmachines/Inkling-2-Mini)。
+- [x] 新增 IQ1_S、IQ2_XXS、IQ2_XS、IQ2_S、IQ3_XXS、IQ4_XS、Q2_0 和 NVFP4 的 CPU 参考和 Metal 投影。使用[有来源和许可说明的 IQ 码本](../crates/bq-ops/grids/README.md)。专家按文件中可选的缩放张量计算。该版小批验证最多合并同一专家的两个槽位，预填按 512 行分块。[优化版](#本轮保留的优化)已改为最多四个槽位。
+- [x] [8 个真实矩阵逐行对照](../benchmarks/results/2026-12-29/inkling-iq1-s/diagnostics/mixed-gemv.txt)覆盖以上 8 种量化。每个矩阵预热 3 次、测量 10 次，专家栈选编号 3。Metal 对 Rust FP64 累加参考的误差均在 `1e-4 + 1e-4 × |参考值|` 内。最大绝对误差 0.005859375 出现在 IQ2_XXS 的原始矩阵乘积上。
+- [x] [独立 CPU 对照](../benchmarks/results/2026-12-29/inkling-iq1-s/diagnostics/reference.txt)使用同一 GGUF、关闭草稿的 BQEngine 和 [llama.cpp 固定版本](https://github.com/ggml-org/llama.cpp/tree/4ce0974e706b419540b3b3e94d08210963761654)。4 条贪心续写各取 8 个 token。CPU 默认 FP16 KV 时，3 条完全相同，第 4 条在输出 ` 3.` 和换行后，第 5 个 ID 为 4867，BQEngine 为 371。[精度复测](../benchmarks/results/2026-12-29/inkling-iq1-s/diagnostics/precision.txt)只把 CPU 的 KV 改为 BF16 或 FP32，两次均与 BQEngine 的 32/32 个 ID 一致。这个结果说明该样本对 KV 精度敏感，不能据此解释 Splash 与 BQEngine 的文本差异。
 - [x] 适配五层非因果 DFlash2 噪声块、四个特征、树验证和拒绝回滚。初版取错隐藏状态的位置且缺少嵌入归一化导致接受率过低，修正为第 5、23、41 次访问的输入残差（从 0 计）与最终归一化输出。候选在加上条件修正后才限制 logit，词表只允许 200058 个有效 ID。草稿使用[发布配置](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)指定的 2048 行窗口。
 - [x] [代码 512 回归](../benchmarks/results/2026-12-29/inkling-iq1-s/verify-code-512.txt)设置 173 间隔的检查点，覆盖短提示、512、追加到 517、再次请求 512，以及新进程恢复。auto 与 all 各有 256/256 个 ID 和五位小数 logit 与关闭草稿的主模型相同。
+- [x] [代码 512 → 256 回归](../benchmarks/results/2026-12-29/inkling-iq1-s/verify-code-512-256.txt)在一次连续生成中检查更长的输出。关闭草稿、auto 和 all 三者的 256 个 ID、五位小数 logit 和文本摘要完全一致，文本摘要与上方长输出组 BQEngine 的全部 13 次输出一致。
+- [x] [代码 8192 回归](../benchmarks/results/2026-12-29/inkling-iq1-s/verify-code-8192.txt)禁用前缀缓存，分别独立完成关闭草稿、auto、all 的预填和生成。三个模式的 64 个 ID、五位小数 logit 和文本摘要完全一致。上方冷请求与重启 SSD 两组 BQEngine 输出的文本摘要也全部匹配，含预热共 26 次。
 - [x] [中文 512 固定种子](../benchmarks/results/2026-12-29/inkling-iq1-s/verify-sample-512.txt)用保留 CPU 采样的旧构建作参考，auto 与 all 各匹配 64/64。[英文 157 的 FP32 投影与 KV](../benchmarks/results/2026-12-29/inkling-iq1-s/verify-en-fp32.txt)各匹配 32/32。以上是 BQEngine 内部一致性检查，不能推出跨引擎质量等价。
 - [x] [2050 → 2055 缓存回归](../benchmarks/results/2026-12-29/inkling-iq1-s/verify-restart-2050.txt)越过局部注意力和草稿窗口。冷、RAM、SSD 及追加后重放分别匹配 24 个输出。人为损坏临时扩展快照后仅拒绝 1 份，回退到 2050，补算 5 个 token，重写后新进程精确命中 2055。仅当包括被拒绝行在内的所有写入都没有覆盖有效窗口时，才跳过驻留 KV 的导入。
-- [x] 定向模块检查。Debug 和 Release 各通过 Metal 文本 36 项、量化参考 1 项、草稿文件校验 1 项、分词 2 项、CLI 参数和本地 GGUF 各 1 项。9 项 Python 统计与报告测试、严格 Clippy、rustfmt、Release 构建及 `doctor` 通过。未执行全工作区测试。
+- [x] 定向模块检查。Debug 和 Release 各通过 Metal 文本 36 项、量化参考 1 项、草稿文件校验 1 项、分词 2 项、CLI 参数和本地 GGUF 各 1 项。10 项 Python 统计与报告测试、严格 Clippy、rustfmt、Release 构建及 `doctor` 通过。未执行全工作区测试。
 
 ## 2026-12-29 · Qwen4 V0.4 / V0.5 开发记录
 

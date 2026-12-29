@@ -1,8 +1,8 @@
 # BQEngine 技术方案 V1.0
 
-建议将 BQEngine 定位为一款**使用 Rust 原生开发、针对 Apple Silicon 深度优化的独立大模型推理引擎**，完整重写 Splash，优先支持 Qwen4 和 DFlash2。
+BQEngine 是面向 Apple Silicon 的 **Rust + Metal 底层推理引擎**，优先支持 Qwen4 和 DFlash2。
 
-核心目标是推理速度达到或超过 Splash，同时具备独立部署能力，后续可接入 BQTrain 和 bqAgent。
+V1.0 交付可独立编译、供其他程序调用的推理库，保留 CLI 用于本地推理、诊断和基准测试。界面、应用打包、安装和自动更新均由接入方负责。性能和输出质量继续按同配置的 Splash 1.9.3 验收。
 
 ## 一、项目定位
 
@@ -18,7 +18,7 @@
 | 模型格式 | GGUF、MLX、Safetensors |
 | Python 依赖 | 无 |
 | Splash 运行时依赖 | 无 |
-| 对外接口 | OpenAI、Anthropic 兼容 API |
+| 对外接口 | Rust 推理 API、CLI，支持 OpenAI 和 Anthropic 格式适配 |
 | 性能目标 | 同等条件下 ≥ Splash |
 
 ### 当前开发设备
@@ -43,18 +43,16 @@
 ```text
 BQEngine
 │
-├── 接入层
-│   ├── CLI 命令行
-│   ├── OpenAI API
-│   ├── Anthropic API
-│   ├── Web 管理界面
-│   └── macOS 桌面应用
+├── 引擎接口
+│   ├── Rust 推理 API
+│   ├── 请求和输出格式适配
+│   └── 本地推理与诊断 CLI
 │
-├── 推理服务层（Rust）
+├── 推理运行时（Rust）
 │   ├── 请求调度
 │   ├── Continuous Batching
 │   ├── 流式输出
-│   ├── 工具调用
+│   ├── 工具调用参数生成
 │   ├── 结构化输出
 │   └── 性能监控
 │
@@ -91,7 +89,6 @@ BQEngine
 | GPU 计算 | Metal、MSL |
 | Metal 调用 | objc2-metal |
 | 异步运行时 | Tokio |
-| HTTP 服务 | Axum |
 | CLI | Clap |
 | 数据序列化 | Serde |
 | 权重映射 | memmap2 |
@@ -99,12 +96,11 @@ BQEngine
 | 分词 | tokenizers + 自研适配 |
 | 模板引擎 | MiniJinja |
 | 结构化生成 | llguidance |
-| 桌面应用 | Tauri + Vue 3 |
 | 性能分析 | Instruments、Metal System Trace |
 
-**整个推理核心自主实现。** 不调用原版 Splash，也不使用 llama.cpp、MLX、Python 作为底层推理服务。
+**整个推理核心自主实现。** 运行时不依赖 Splash、llama.cpp、MLX 或 Python。MLX 4bit 指待支持的权重格式。
 
-GPU 计算内核使用 MSL 编写，主机端计算调度、模型实现、内存管理和服务全部使用 Rust。
+GPU 计算内核使用 MSL 编写，主机端计算调度、模型实现、内存管理和引擎接口使用 Rust。
 
 ---
 
@@ -303,7 +299,7 @@ Qwen4 的 PLE 表需要重点优化，上游也采用 SSD 按需读取方式降�
 | 峰值内存 | 以不增加为目标 | 降低 10% |
 | 输出质量 | 不降低 | 保持一致 |
 
-以上百分比均相对于同配置的 Splash，优化目标属于研发目标，尚未实测。
+以上百分比均相对于同配置的 Splash。已有的[开发与性能记录](task.md)按模型和场景分别报告，完整发布矩阵仍待验收。
 
 ### 基准测试矩阵
 
@@ -337,76 +333,48 @@ Qwen4 的 PLE 表需要重点优化，上游也采用 SSD 按需读取方式降�
 
 ---
 
-## 七、对外服务接口
+## 七、引擎接口与调用边界
 
-建议兼容主流推理服务协议，方便后续直接接入 BQTrain、bqAgent、Claude Code 和其他本地应用。
+### Rust 推理 API
 
-### OpenAI 兼容接口
+接入方在进程内调用引擎。以下为规划中的接口能力，实际进度见[开发记录](./task.md)。
 
-```http
-GET  /v1/models
-POST /v1/chat/completions
-POST /v1/responses
-```
+| 能力 | 引擎职责 |
+|---|---|
+| 模型与资源 | 加载、校验和释放主模型与草稿，配置上下文长度和内存预算 |
+| 输入处理 | 分词、计数、套用对话模板，接受原始 token ID |
+| 推理与调度 | 提交并发请求，流式返回已确认的 token，取消请求并回收资源 |
+| 结构化输出 | 按 JSON Schema 约束生成，返回工具名和参数，由调用方执行工具 |
+| 状态与指标 | 查询运行状态、缓存和内存用量，清理缓存，读取耗时与草稿接受率 |
 
-### Anthropic 兼容接口
+### 协议适配
 
-```http
-POST /v1/messages
-POST /v1/messages/count_tokens
-```
+计划适配 OpenAI Chat Completions、Responses 和 Anthropic Messages 等请求、流式事件与用量字段。宿主程序负责 HTTP 或 Unix Socket 监听、认证和 SSE 传输。BQEngine 本身无需监听网络端口。
 
-### 引擎管理接口
+### 本地命令行
 
-```http
-GET  /health
-GET  /ready
-GET  /status
-GET  /metrics
-
-POST /api/models/load
-POST /api/models/unload
-POST /api/generation/cancel
-
-GET  /api/cache/stats
-POST /api/cache/clear
-```
-
-支持 HTTP、Unix Socket、SSE 流式输出、API Key 认证、工具调用、JSON Schema 和生成取消。
-
-### 命令行设计
-
-以下为拟定的使用方式。
+以下命令使用本地权重。`MODEL` 指向 GGUF 文件或第一分片，`DRAFT` 指向匹配的 BF16 草稿目录。
 
 ```bash
 # 检测硬件环境
 bqengine doctor
 
-# 搜索模型
-bqengine search qwen4
+# 检查权重和分词
+bqengine inspect "$MODEL"
+bqengine tokenize --model "$MODEL" --chat --prompt '你好'
 
-# 下载模型及自动匹配草稿
-bqengine pull unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M
+# 本地推理
+bqengine run --model "$MODEL" --draft "$DRAFT" --prompt '你好'
 
-# 启动推理服务
-bqengine serve \
-  --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M \
-  --draft auto \
-  --max-context 32768 \
-  --port 8080
-
-# 命令行对话
-bqengine run qwen4
-
-# 性能测试
-bqengine bench --model qwen4
+# 合成矩阵基准，整模对照见 README
+bqengine bench --synthetic
 ```
 
 ---
 
 ## 八、工程目录设计
 
-采用 Cargo Workspace 多模块架构。
+以下是 Cargo Workspace 的目标模块划分，当前已接入的模块见 [Cargo.toml](../Cargo.toml)。
 
 ```text
 bqengine/
@@ -428,10 +396,10 @@ bqengine/
 │   ├── bq-cache/            # 多级缓存
 │   ├── bq-scheduler/        # 并发调度
 │   ├── bq-vision/           # 多模态
-│   ├── bq-hub/              # 模型下载
+│   ├── bq-hub/              # 可选的模型定位与下载
 │   ├── bq-engine/           # 推理运行时
-│   ├── bq-api/              # HTTP 服务
-│   └── bq-cli/              # 命令行
+│   ├── bq-api/              # 推理接口与协议格式适配
+│   └── bq-cli/              # 本地推理、诊断和基准测试
 ├── kernels/
 │   ├── metal/
 │   ├── quant/
@@ -439,15 +407,12 @@ bqengine/
 │   ├── moe/
 │   ├── delta/
 │   └── dflash/
-├── apps/
-│   ├── desktop/
-│   └── web/
 ├── benchmarks/
 ├── tests/
 └── docs/
 ```
 
-核心引擎可以独立编译为 Rust Library 和命令行程序，桌面应用为可选组件。
+推理库独立编译，CLI 和协议适配模块共享同一套推理逻辑。
 
 ---
 
@@ -460,42 +425,18 @@ bqengine/
 | V0.3 | DFlash2 推测解码 | 自动匹配、并行验证、无损生成 |
 | V0.4 | 性能专项优化 | Qwen4 单请求性能达到或超过 Splash |
 | V0.5 | KV、Prefix、SSD、PLE 缓存 | 长上下文及缓存性能达标 |
-| V0.6 | 并发调度、API、工具调用 | 多并发吞吐达到或超过 Splash |
+| V0.6 | 并发调度、推理 API、工具调用与结构化输出 | 支持流式输出和取消，多并发吞吐达到或超过 Splash |
 | V0.7 | 扩展模型家族与量化格式 | 覆盖 Splash 支持的其他模型 |
 | V0.8 | 图片、PDF、视频等多模态 | 对齐上游对应模型能力 |
-| V0.9 | Web、桌面应用、安装与更新 | 独立运行及管理 |
-| V1.0 | 完整功能及性能验收 | 实现约定版本的完整替代 |
+| V1.0 | 底层推理引擎发布验收 | V0.1 至 V0.8 的引擎能力齐备，推理库可独立集成，逐场景通过第六节性能与质量验收 |
 
-最终还需要覆盖 Splash 支持的 Qwen3.8、Qwen3.6、Qwen3.5、Muse Glimmer、Mistral 5 Nano、Inkling 2 和 Flint 等模型家族，以及相应的高级缓存、适配器和部署能力。[上游模型支持清单](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/docs/models.md)
+最终还需要覆盖 Splash 支持的 Qwen3.8、Qwen3.6、Qwen3.5、Muse Glimmer、Mistral 5 Nano、Inkling 2 和 Flint 等模型家族，以及相应的高级缓存和模型适配器能力。[上游模型支持清单](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/docs/models.md)
 
 ---
 
-## 十、与 BQTrain 的关系
+## 十、与宿主程序的关系
 
-BQEngine 保持独立项目，未来作为 BQTrain 的一个可选推理引擎。
-
-```text
-BQTrain Desktop
-│
-├── Go 核心服务
-│   ├── 模型库
-│   ├── 模型下载
-│   ├── 对话管理
-│   └── 推理引擎调度
-│
-├── BQEngine（Rust）
-│   ├── Qwen4
-│   ├── DFlash2
-│   ├── Metal
-│   └── 多模型推理
-│
-├── llama.cpp
-├── MLX
-├── Splash
-└── Unsloth Studio
-```
-
-后续可以逐步将 BQEngine 设为兼容模型的默认推理引擎，同时保留其他引擎供用户选择。
+BQTrain、bqAgent 等宿主程序可调用 BQEngine，负责模型库、会话管理和用户交互。BQEngine 负责模型执行、请求调度与推理状态管理。引擎的构建、测试和发布均可独立完成。
 
 ---
 
@@ -512,6 +453,4 @@ BQTrain Desktop
 3. **DFlash2 端到端性能验证**  
    验证草稿接受率、状态回滚、实际生成速度和输出质量。
 
-这三个验证直接决定整个项目能否达到性能目标，应当优先于管理界面和外围功能开发。
-
-**方案编制时仅完成技术调研和方案设计，尚未创建工程、下载权重或执行性能测试。**
+上述验证结果与尚未通过的验收项记录在 [docs/task.md](./task.md)。

@@ -26,7 +26,7 @@ impl Conv {
         })
     }
     fn input(&self, p: &Pass<'_>, b: &Work) {
-        p.run("ink_norm", 1, &[&b.hidden, &self.norm, &b.norm[0]], &[]);
+        p.ink_norm(&b.hidden, &self.norm, &b.norm[0]);
         p.mul(&self.dynamic, &b.norm[0], &b.dynamic);
         p.run(
             "ink_draft_input",
@@ -74,15 +74,20 @@ impl Block {
             down: l.linear("mlp.down_proj", 6912, H)?,
         })
     }
-    fn kv(&self, p: &Pass<'_>, b: &Work, cache: &Buffer, pos: u32) {
-        p.mul(&self.k, &b.norm[1], &b.k);
-        p.mul(&self.v, &b.norm[1], &b.v);
+    fn kv(&self, p: &Pass<'_>, b: &Work, cache: &Buffer, pos: u32, query: bool) {
+        if query {
+            p.joint(
+                &b.norm[1],
+                &[(&self.q, &b.q), (&self.k, &b.k), (&self.v, &b.v)],
+            );
+        } else {
+            p.joint(&b.norm[1], &[(&self.k, &b.k), (&self.v, &b.v)]);
+        }
         p.run("ink_draft_kv", 8, &[&b.k, &b.v, &self.kn, cache], &[pos]);
     }
     fn noise(&self, p: &Pass<'_>, b: &Work, cache: &Buffer, pos: u32) {
         self.attention.input(p, b);
-        p.mul(&self.q, &b.norm[1], &b.q);
-        self.kv(p, b, cache, pos);
+        self.kv(p, b, cache, pos, true);
         p.run("ink_draft_q", 32, &[&b.q, &self.qn, &b.draft_q], &[pos]);
         p.grid(
             "ink_noise_attention",
@@ -96,8 +101,10 @@ impl Block {
         p.mul(&self.o, &b.context, &b.output);
         self.attention.residual(p, b);
         self.mlp.input(p, b);
-        p.mul(&self.gate, &b.norm[1], &b.pair);
-        p.mul(&self.up, &b.norm[1], &b.draft_up);
+        p.joint(
+            &b.norm[1],
+            &[(&self.gate, &b.pair), (&self.up, &b.draft_up)],
+        );
         p.run("ink_glu", 6912 / 32, &[&b.pair, &b.draft_up, &b.gated], &[]);
         p.mul(&self.down, &b.gated, &b.output);
         self.mlp.residual(p, b);
@@ -144,21 +151,16 @@ impl Draft {
     }
     pub fn inject(&self, p: &Pass<'_>, b: &Work, s: &State, pos: u32) {
         p.mul(&self.fc, &b.taps, &b.output);
-        p.run(
-            "ink_norm",
-            1,
-            &[&b.output, &self.hidden_norm, &b.norm[1]],
-            &[],
-        );
+        p.ink_norm(&b.output, &self.hidden_norm, &b.norm[1]);
         for (layer, cache) in self.blocks.iter().zip(&s.draft) {
-            layer.kv(p, b, cache, pos);
+            layer.kv(p, b, cache, pos, false);
         }
     }
     pub fn propose(&self, p: &Pass<'_>, b: &Work, s: &State, head: &Linear, pos: u32, anchor: u32) {
         for (layer, cache) in self.blocks.iter().zip(&s.draft) {
             layer.noise(p, b, cache, pos);
         }
-        p.run("ink_norm", 1, &[&b.hidden, &self.norm, &b.norm[0]], &[]);
+        p.ink_norm(&b.hidden, &self.norm, &b.norm[0]);
         let n = p.n - 1;
         super::project_logits(p, b, head, n, true);
         p.rows(&self.gate, &b.norm[0], &b.select, 1, n);
@@ -177,11 +179,21 @@ impl Draft {
         anchor: u32,
         mode: VerifyRows,
         stop: impl Fn(u32) -> bool,
+        history: Option<&[u32]>,
     ) -> Result<Tree> {
         let mut top = [0.; 7 * 32];
         let mut scores = [0.; 7 * 256];
         gpu::get(&b.top, 0, &mut top[..n * 32]);
         gpu::get(&b.mix, 0, &mut scores[..n * 256]);
+        if let Some(history) = history {
+            return super::selector::select(
+                &top[..n * 32],
+                &scores[..n * 256],
+                history,
+                mode,
+                stop,
+            );
+        }
         select(
             &top[..n * 32],
             &scores[..n * 256],
