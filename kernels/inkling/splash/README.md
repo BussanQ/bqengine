@@ -1,8 +1,8 @@
 # Inkling 的 Metal 分块实现
 
-本目录移植自 [IncoAI Splash 1.9.3](https://github.com/incoai/splash/tree/0f6074d4fb75d46f692ba410fe993916ae7b6cec/runtime)，固定提交 `0f6074d4fb75d46f692ba410fe993916ae7b6cec`。各 Metal 文件头记录来源及修改。上游的 [Apache 2.0 许可证](LICENSE)和 [ggml 的第三方声明](THIRD_PARTY_NOTICES)随源码保留。[候选选择器](../../../crates/bq-metal/src/text/inkling/selector.rs)也按这份上游版本移植。
+本目录移植自 [IncoAI Splash 1.9.3](https://github.com/incoai/splash/tree/0f6074d4fb75d46f692ba410fe993916ae7b6cec/runtime)，固定提交 `0f6074d4fb75d46f692ba410fe993916ae7b6cec`。各 Metal 文件头记录来源及修改。上游的 [Apache 2.0 许可证](LICENSE)和 [ggml 的第三方声明](THIRD_PARTY_NOTICES)随源码保留。[候选选择器](../../../crates/bq-dflash/src/selector.rs)也按这份上游版本移植。
 
-[绑定与调度](../../../crates/bq-metal/src/text/gpu/inkling_tiles.rs)在构建时嵌入源文件，运行时用 Metal 4 编译。Rust 负责校验尺寸和偏移、分配缓冲区、编排推理及管理缓存。推理不需要安装 Splash，也不会加载其二进制、模型缓存或 Python 包。只有对照测试会启动独立的 Splash 进程。
+[共享 GGUF 投影](../../../crates/bq-metal/src/text/gpu/gguf_tiles.rs)和 [Inkling 绑定与调度](../../../crates/bq-metal/src/text/gpu/inkling_tiles.rs)在构建时嵌入源文件，运行时用 Metal 4 编译。Rust 负责校验尺寸和偏移、分配缓冲区、编排推理及管理缓存。推理不需要安装 Splash，也不会加载其二进制、模型缓存或 Python 包。只有对照测试会启动独立的 Splash 进程。
 
 ## 如何选择
 
@@ -26,7 +26,7 @@
 | [experts](experts.metal) | [moe_gguf.metal](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/runtime/metal/kernels/shared/moe_gguf.metal)、`kernels/shared/moe.metal` | 固定 128 个专家、每行 8 条路由。按专家分组，解码在一次派发中串联 gate/up、软截断激活和 down。预填充时，8 个 SIMD 组各复制一条路由。批次达到 1024 行时，每个专家的矩阵分块上限从 32 提至 48 行 |
 | [gates](gates.metal)、[convolution](convolution.metal) | `block_residual_mix.metal`、`message_gate.metal`、`short_convolution_row.h`、[short_convolution.metal](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/runtime/metal/kernels/shared/short_convolution.metal) | 48 次访问分别保留卷积历史。长于 8 行的提示按每线程 4 个通道、每块 16 行计算短卷积。只有首块读取环形缓冲区的历史，由相同线程写入最后 3 行，避免覆盖尚在读取的历史 |
 | [relative](relative.metal) | [relative_attention_part.h](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/runtime/metal/kernels/common/relative_attention_part.h)、`relative_attention_store.h`、`matmul_lanes.h` | 适配每次访问独立的环形 KV。预填充按绝对位置对齐 32 个查询，解码按 128 个历史位置分段。同页分支共用历史，跨页时只重排相关的末尾页。预填充与解码分别限制线程组内存 |
-| [sampling](sampling.metal)、[selector](../../../crates/bq-metal/src/text/inkling/selector.rs) | [sampling.metal](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/runtime/metal/kernels/decode/sampling.metal)、[VerifyBudget.hpp](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/runtime/model/VerifyBudget.hpp)、[LookupProposals.hpp](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/runtime/model/LookupProposals.hpp)、[StepCosts.cpp](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/runtime/model/StepCosts.cpp) | 按绝对位置和候选 token 生成共享采样噪声。合并历史后缀和草稿的候选，按先验接受概率排序。单请求用固定成本曲线，未接入服务端多请求调度和在线拟合 |
+| [sampling](sampling.metal)、[selector](../../../crates/bq-dflash/src/selector.rs) | [sampling.metal](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/runtime/metal/kernels/decode/sampling.metal)、[VerifyBudget.hpp](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/runtime/model/VerifyBudget.hpp)、[LookupProposals.hpp](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/runtime/model/LookupProposals.hpp)、[StepCosts.cpp](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/runtime/model/StepCosts.cpp) | 按绝对位置和候选 token 生成共享采样噪声。合并历史后缀和草稿的候选，按先验接受概率排序。单请求用固定成本曲线，未接入服务端多请求调度和在线拟合 |
 
 ## 线程组内存
 

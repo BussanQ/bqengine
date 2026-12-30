@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import subprocess as sp
 import tempfile
-from compare import CASES, check_inkling_layout, configure_model, digest, inkling, inputs, require, short_prompt
+from compare import CASES, check_kernel_layout, configure_model, digest, inkling, inputs, require, short_prompt
 
 
 def generate(a, prompts, mode, cache):
@@ -34,7 +34,15 @@ def generate(a, prompts, mode, cache):
     require(settings['activations'] == a.activations and settings['kv'] == a.kv and settings['state'] == 'fp32',
             'wrong projection, KV or recurrent precision')
     require(settings['draft'] == ('off' if mode == 'off' else 'dflash2-bf16'), 'unexpected draft configuration')
-    check_inkling_layout(settings)
+    if 'family' in settings or inkling(a):
+        require(settings.get('family') == a.family, 'wrong BQEngine model family')
+    layout = check_kernel_layout(settings)
+    if binary == a.bin:
+        require(layout == getattr(a, 'kernel_layout', layout),
+                'target kernel layout changed between runs')
+        a.kernel_layout = layout
+    if layout:
+        print(f'{mode:4} {layout[0]} kernels={layout[1]} draft_projection={settings["draft_projection"]}', flush=True)
     require(mode == 'off' or settings['verify_rows'] == mode, 'wrong verification mode')
     results = []
     require(len(traces) == len(prompts), 'missing trace')
@@ -54,13 +62,23 @@ def generate(a, prompts, mode, cache):
         require(len(ids) == int(stats['output_tokens']) and len(pairs) in (len(ids), len(ids)+1), 'invalid trace length')
         require(ids == [int(t) for t, _ in pairs[:len(ids)]], 'stream differs from target trace')
         require(int(stats['prompt_tokens']) == len(prompts[i]), 'wrong input length')
+        if 'target_passes' in stats:
+            calls, cycles = int(stats['target_passes']), int(stats['cycles'])
+            require(calls == len(pairs) - 1 if mode == 'off' else cycles <= calls <= cycles + 1,
+                    'wrong number of target passes')
+        if stats['cached_tokens'] == stats['prompt_tokens']:
+            require(int(stats.get('prefill_replayed_tokens', 0)) == 0, 'exact hit replayed prompt rows')
+            require(float(stats.get('write_behind_ms', 0)) == 0, 'exact hit rewrote an SSD snapshot')
         trace_sha = digest(json.dumps(pairs, separators=(',', ':')).encode())
         print(f'{mode:4} prompt={len(prompts[i]):5} output={len(ids):3} cache={stats["cache"]}:{stats["cached_tokens"]} '
               f'accepted={stats["accepted"]}/{stats["proposed"]} trees={stats["trees"]} redirects={stats["redirects"]} '
               f'wide={stats.get("wide_copies", "0")} replays={stats.get("delta_replays", "0")} '
+              f'target_passes={stats.get("target_passes", "-")} '
+              f'prefill_replayed={stats.get("prefill_replayed_tokens", "0")} '
               f'ttft_ms={stats["ttft_ms"]} decode_tok_s={stats["decode_tok_s"]} '
               f'lookup_ms={stats.get("lookup_ms", "-")} restore_ms={stats.get("restore_ms", "-")} '
               f'store_ms={stats.get("store_ms", "-")} invalid={stats["invalid_cache"]} '
+              f'write_behind_ms={stats.get("write_behind_ms", "-")} write_wait_ms={stats.get("write_wait_ms", "-")} '
               f'metal_peak_bytes={stats["metal_peak_bytes"]} trace_sha256={trace_sha}', flush=True)
         results.append((pairs, stats))
     require(not out, 'unexpected trailing output')
@@ -145,6 +163,10 @@ def check_cache(a, prompt, suffix, root):
     shared = 0 if inkling(a) else len(prompt) // 1024 * 1024 * 10 * 1152 * (2 if a.kv == 'bf16' else 4)
     require(int(extended[1]['shared_kv_bytes']) == int(extended[1]['ssd_prefix_bytes']) == shared,
             'extension did not reuse the expected number of sealed KV bytes')
+    if not inkling(a) and 'write_behind_ms' in cold[1]:
+        for _, stats in (cold, extended):
+            require(int(stats['snapshots']) == 1 and float(stats['write_behind_ms']) > 0
+                    and float(stats['write_wait_ms']) >= 0, 'missing final SSD write')
     print(f'{len(prompt)}-token prefix: cold / RAM / SSD matched; extension / RAM / SSD matched; '
           f'{shared} sealed KV bytes reused', flush=True)
     if a.check_corruption:

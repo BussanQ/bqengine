@@ -7,7 +7,7 @@ use crate::text::{
 
 fn device() -> Result<Option<Gpu>> {
     let mut g = Gpu::for_model(KvFormat::Bf16, Activations::Bf16, true)?;
-    if !g.supports_inkling_tiles() {
+    if !g.supports_gguf_tiles() {
         eprintln!("Apple9 Metal 4 tiles unavailable");
         return Ok(None);
     }
@@ -155,7 +155,7 @@ fn affine_draft_matches_reference_codes_and_rejects_nonfinite_weights() -> Resul
         values.push(wide(bits));
     }
     let pack =
-        |src: &[u8]| g.pack_inkling(Matrix::new(src, Kind::BF16, cols, rows)?, rows, None, true);
+        |src: &[u8]| g.pack_tiles(Matrix::new(src, Kind::BF16, cols, rows)?, rows, None, true);
     let w = pack(&raw)?;
     let bytes = read(&w.data, rows * groups * 36);
     let meta = w.planes.unwrap().meta as usize;
@@ -579,7 +579,7 @@ fn routed_residual_matches_separate_convolution_across_a_ring_seam() -> Result<(
     }
     .import(&raw);
     let reverse: Vec<_> = (0..64).map(|i| f32::from_bits((i * 53) % 64)).collect();
-    gpu::put(&g.ink_tiles.as_ref().unwrap().reverse, 0, &reverse);
+    gpu::put(&g.tiles.as_ref().unwrap().reverse, 0, &reverse);
     let weights: Vec<_> = values(8 * n, 88)
         .into_iter()
         .map(|x| 1. / (1. + (-x).exp()))

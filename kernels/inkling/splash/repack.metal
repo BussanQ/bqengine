@@ -130,6 +130,15 @@ static inline void gguf_repack_group(device const uchar *row, uint layout, uint 
       if (j == 0) { for (uint i = 0; i < 16; ++i) meta[i] = blk[192 + i]; meta[16] = blk[208]; meta[17] = blk[209]; meta[18] = 0; meta[19] = 0; }
       break;
     }
+#ifdef BQ_QWEN_TILES
+    case GGUF_FMT_BF16: {
+      // Element e of group j is value 32 j + e. No scale is stored: g = 1.
+      device const ushort *values = (device const ushort *)blk + 32 * j;
+      for (uint e = 0; e < 32; ++e) ((device ushort *)out0)[quant_slot(e)] = values[e];
+      if (j == 0) *((device float *)meta) = 1.0f;
+      break;
+    }
+#endif
     case GGUF_FMT_Q80: {
       for (uint e = 0; e < 32; ++e) lo[quant_slot(e)] = blk[2 + e];
       gguf_store_bits(lo, 8, out0);

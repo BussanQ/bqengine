@@ -258,10 +258,11 @@ template <class T, class S> inline device coherent(device) const T *input_cast(d
 // On Apple9, matmul2d carries its FP32 accumulator through consecutive
 // groups of 32. Keep that order for sparse experts too. A separate sum
 // per group changes the rounding when an expert gets a third route.
+// Short Qwen prompts and the final prompt head use the original per-group sums.
 template <class F, ushort Rows, class RowAt>
 inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uchar *w0, device uchar *w1,
                             device uchar *meta, uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
-                            thread float (&sums)[Rows]) {
+                            thread float (&sums)[Rows], bool grouped = false) {
   const uint groups = input_size / 32, units = groups / F::MetaGroups;
   const uint plane_tile = column / QUANT_TILE_ROWS, plane_row = column % QUANT_TILE_ROWS;
   device uchar *tw0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0;
@@ -289,7 +290,7 @@ inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uch
     for (ushort r = 0; r < Rows; ++r) {
       if (r >= rows) break;
       const auto xr = input_cast<uint4>(row_at(r) + g * 32);
-      float sum = totals[r];
+      float sum = grouped ? 0.f : totals[r];
 #pragma unroll
       for (ushort i = 0; i < 8; ++i) {
         const uint4 q = xr[i / 2];
@@ -299,7 +300,7 @@ inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uch
         sum = sum + wv.z * xv.z;
         sum = sum + wv.w * xv.w;
       }
-      totals[r] = sum;
+      totals[r] = grouped ? totals[r] + sum : sum;
     }
   }
 #pragma unroll

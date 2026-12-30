@@ -386,6 +386,25 @@ template <uint Bits, uint Groups> struct FmtAffine {
   }
 };
 template <class F> struct QuantWideCodes { static constexpr constant bool value = false; };
+#ifdef BQ_QWEN_TILES
+// BF16, F16: plane0 the 16-bit values (bytes 16c..16c+15 = chunk c); meta an fp32 scale g per block. value = g * x.
+template <uint F, class V> struct FmtFloat16 {
+  QUANT_FORMAT(F, QuantFloat16, 0, 32 * MetaGroups, false);
+  typedef V Value;
+  struct Payload { uint4 a, b, c, d; }; typedef uint4 Chunk; typedef float Meta;
+  static Payload load(device uchar *p0, device uchar *) {
+    device const uint4 *w = (device const uint4 *)p0;
+    return {w[0], w[1], w[2], w[3]};
+  }
+  static Meta loadMeta(device uchar *m) { return *((device float *)m); }
+  static Chunk chunk(Payload w, ushort c) { return c < 2 ? (c ? w.b : w.a) : (c == 2 ? w.c : w.d); }
+  static Chunk loadChunk(device uchar *p0, device uchar *, ushort c) { return *((device uint4 *)(p0 + 16 * c)); }
+  static uint4 values(Chunk q) { return q; }
+  static QuantCoef coef(Meta g, ushort) { return {float2(g)}; }
+};
+typedef FmtFloat16<GGUF_FMT_BF16, bfloat> FmtBF16;
+#endif
+
 #undef QUANT_FORMAT
 #undef QUANT_FORMAT_OWN_SCALES
 #undef QUANT_FORMAT_META

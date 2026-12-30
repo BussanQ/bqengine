@@ -1,8 +1,7 @@
 use anyhow::{ensure, Result};
-use bq_formats::{DFlash2, Weights};
-use bq_metal::text::{
-    Activations, CacheReport, Inkling, InklingKernels, KvFormat, Prediction, Session, Verification,
-    VerifyRows, MAX_CONTEXT,
+use bq_engine::local::{
+    Activations, DFlash2, KernelMode, KvFormat, LocalConfig, LocalSession, VerifyRows, Weights,
+    MAX_CONTEXT,
 };
 use bq_tokenizer::Tokenizer;
 use clap::{Args, ValueEnum};
@@ -21,6 +20,23 @@ impl std::fmt::Display for Precision {
             Self::Bf16 => "bf16",
             Self::Fp32 => "fp32",
         })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Kernels {
+    Auto,
+    Standard,
+    Tiled,
+}
+
+impl From<Kernels> for KernelMode {
+    fn from(value: Kernels) -> Self {
+        match value {
+            Kernels::Auto => Self::Auto,
+            Kernels::Standard => Self::Standard,
+            Kernels::Tiled => Self::Tiled,
+        }
     }
 }
 
@@ -66,8 +82,11 @@ pub struct Run {
     #[arg(long, default_value = "fp32", value_enum)]
     activations: Precision,
     /// Inkling 内核。tiled 需 Apple9、Metal 4、BF16 激活与 KV，草稿投影转 AF4G64
-    #[arg(long, default_value = "auto", value_parser = ["auto", "standard", "tiled"])]
-    inkling_kernels: String,
+    #[arg(long, default_value = "auto", value_enum)]
+    inkling_kernels: Kernels,
+    /// Qwen4 XL 内核。tiled 需 Apple9、Metal 4、BF16 激活与 KV，草稿投影转 AF4G64
+    #[arg(long, default_value = "auto", value_enum)]
+    qwen_kernels: Kernels,
     /// 内存中保存已处理提示词的状态上限，0 关闭
     #[arg(long, default_value_t = 0)]
     prefix_mib: usize,
@@ -91,64 +110,6 @@ pub struct Run {
     trace: bool,
 }
 
-enum Engine<'a> {
-    Qwen(Box<Session<'a>>),
-    Inkling(Box<Inkling<'a>>),
-}
-impl Engine<'_> {
-    fn begin(&mut self, prompt: &[u32]) -> Result<(Prediction, CacheReport)> {
-        match self {
-            Self::Qwen(s) => s.begin(prompt),
-            Self::Inkling(s) => s.begin(prompt),
-        }
-    }
-    fn advance(
-        &mut self,
-        anchor: u32,
-        n: usize,
-        mode: VerifyRows,
-        stop: impl Fn(u32) -> bool,
-    ) -> Result<Vec<Prediction>> {
-        match self {
-            Self::Qwen(s) => s.advance(anchor, n, mode, stop),
-            Self::Inkling(s) => s.advance(anchor, n, mode, stop),
-        }
-    }
-    fn verification(&self) -> Verification {
-        match self {
-            Self::Qwen(s) => s.verification(),
-            Self::Inkling(s) => s.verification(),
-        }
-    }
-    fn ple_stats(&self) -> (usize, usize) {
-        match self {
-            Self::Qwen(s) => s.ple_stats(),
-            Self::Inkling(_) => (0, 0),
-        }
-    }
-    fn metal_bytes(&self) -> (usize, usize) {
-        match self {
-            Self::Qwen(s) => s.metal_bytes(),
-            Self::Inkling(s) => {
-                let b = s.metal_bytes();
-                (b, b)
-            }
-        }
-    }
-    fn metal_peak_bytes(&self) -> usize {
-        match self {
-            Self::Qwen(s) => s.metal_peak_bytes(),
-            Self::Inkling(s) => s.metal_peak_bytes(),
-        }
-    }
-    fn mapped_expert_bytes(&self) -> usize {
-        match self {
-            Self::Qwen(s) => s.mapped_expert_bytes(),
-            Self::Inkling(s) => s.mapped_expert_bytes(),
-        }
-    }
-}
-
 pub fn run(args: Run) -> Result<()> {
     ensure!(
         (1..=MAX_CONTEXT).contains(&args.max_context)
@@ -170,9 +131,18 @@ pub fn run(args: Run) -> Result<()> {
     let tok = Tokenizer::load(model.header())?;
     let inkling = model.header().architecture.as_deref() == Some("inkling2_loop");
     ensure!(
-        inkling || args.inkling_kernels == "auto",
+        inkling || args.inkling_kernels == Kernels::Auto,
         "--inkling-kernels only applies to Inkling-2-Mini"
     );
+    ensure!(
+        !inkling || args.qwen_kernels == Kernels::Auto,
+        "--qwen-kernels only applies to Qwen4"
+    );
+    let kernels = KernelMode::from(if inkling {
+        args.inkling_kernels
+    } else {
+        args.qwen_kernels
+    });
     let family = if inkling {
         "Inkling-2-Mini"
     } else {
@@ -217,35 +187,20 @@ pub fn run(args: Run) -> Result<()> {
         Precision::Bf16 => Activations::Bf16,
         Precision::Fp32 => Activations::Fp32,
     };
-    let mut session = if inkling {
-        let mut s = Inkling::load_with_kernels(
-            &model,
-            args.max_context,
-            file.as_ref(),
+    let mut session = LocalSession::load(
+        &model,
+        file.as_ref(),
+        LocalConfig {
+            context: args.max_context,
+            ple_rows: args.ple_rows,
             kv,
             limit,
             activations,
-            match args.inkling_kernels.as_str() {
-                "tiled" => InklingKernels::Tiled,
-                "standard" => InklingKernels::Standard,
-                _ => InklingKernels::Auto,
-            },
-        )?;
-        s.set_sampling(args.temperature, args.seed)?;
-        Engine::Inkling(Box::new(s))
-    } else {
-        let mut session = Session::load_with_activations(
-            &model,
-            args.max_context,
-            args.ple_rows,
-            file.as_ref(),
-            kv,
-            limit,
-            activations,
-        )?;
-        session.set_sampling(args.temperature, args.seed)?;
-        Engine::Qwen(Box::new(session))
-    };
+            kernels,
+            temperature: args.temperature,
+            seed: args.seed,
+        },
+    )?;
     if args.prefix_mib != 0 || args.ssd_dir.is_some() {
         let disk = mib(args.ssd_mib)?;
         let config = bq_cache::CacheConfig {
@@ -253,10 +208,7 @@ pub fn run(args: Run) -> Result<()> {
             ssd: args.ssd_dir.map(|p| (p, disk)),
             salt: args.cache_salt,
         };
-        match &mut session {
-            Engine::Qwen(s) => s.configure_cache(config, args.cache_step)?,
-            Engine::Inkling(s) => s.configure_cache(config, args.cache_step)?,
-        }
+        session.configure_cache(config, args.cache_step)?;
     }
     let draft = if file.is_some() {
         "dflash2-bf16"
@@ -268,18 +220,17 @@ pub fn run(args: Run) -> Result<()> {
     let metal_mib = used.div_ceil(1 << 20);
     let metal_plan_mib = planned.div_ceil(1 << 20);
     let mapped_expert_bytes = session.mapped_expert_bytes();
-    let layout = match &session {
-        Engine::Inkling(s) if s.uses_packed_tiles() => {
-            if draft == "off" {
-                " inkling_kernels=tiled draft_projection=off"
-            } else {
-                " inkling_kernels=tiled draft_projection=af4g64"
-            }
-        }
-        Engine::Inkling(_) if draft == "off" => " inkling_kernels=standard draft_projection=off",
-        Engine::Inkling(_) => " inkling_kernels=standard draft_projection=bf16",
-        Engine::Qwen(_) => "",
+    let family_key = if inkling { "inkling" } else { "qwen" };
+    let tiled = session.uses_packed_tiles();
+    let path = if tiled { "tiled" } else { "standard" };
+    let projection = if draft == "off" {
+        "off"
+    } else if tiled {
+        "af4g64"
+    } else {
+        "bf16"
     };
+    let layout = format!(" {family_key}_kernels={path} draft_projection={projection}");
     let settings = format!(
         "family={family} max_context={} draft={draft} verify_rows={} kv={} state=fp32 activations={} mapped_expert_bytes={mapped_expert_bytes}{layout}",
         args.max_context, args.verify_rows, args.kv_format, args.activations
@@ -330,7 +281,7 @@ pub fn run(args: Run) -> Result<()> {
         }
         let (before_hits, before_misses) = session.ple_stats();
         let start = Instant::now();
-        let (prediction, cache) = session.begin(&prompt)?;
+        let (prediction, mut cache) = session.begin(&prompt)?;
         let mut batch = vec![prediction];
         let first = Instant::now();
         let mut generated = Vec::new();
@@ -356,6 +307,7 @@ pub fn run(args: Run) -> Result<()> {
                 tok.is_stop(id)
             })?;
         }
+        session.finish_cache_write(&mut cache)?;
         let elapsed = first.elapsed().as_secs_f64();
         let prefill = (first - start).as_secs_f64();
         let (hits, misses) = session.ple_stats();
@@ -367,10 +319,11 @@ pub fn run(args: Run) -> Result<()> {
         };
         let report = format!(
             "prompt_tokens={} output_tokens={} ttft_ms={:.3} prefill_tok_s={:.2} \
-             decode_tok_s={:.2} total_ms={:.3} ple_hits={} ple_misses={} cycles={} \
+             decode_tok_s={:.2} total_ms={:.3} ple_hits={} ple_misses={} cycles={} target_passes={} \
              proposed={} accepted={} copied={} wide_copies={} delta_replays={} trees={} redirects={} acceptance={:.4} \
-             cache={source} cached_tokens={} snapshots={} invalid_cache={} \
-             shared_kv_bytes={} ssd_prefix_bytes={} lookup_ms={:.3} restore_ms={:.3} store_ms={:.3}",
+             cache={source} cached_tokens={} prefill_replayed_tokens={} snapshots={} invalid_cache={} \
+             shared_kv_bytes={} ssd_prefix_bytes={} lookup_ms={:.3} restore_ms={:.3} store_ms={:.3} \
+             write_behind_ms={:.3} write_wait_ms={:.3}",
             prompt.len(),
             generated.len(),
             prefill * 1e3,
@@ -380,6 +333,7 @@ pub fn run(args: Run) -> Result<()> {
             hits - before_hits,
             misses - before_misses,
             stats.cycles,
+            stats.target_passes(),
             stats.proposed,
             stats.accepted,
             stats.copied,
@@ -389,6 +343,7 @@ pub fn run(args: Run) -> Result<()> {
             stats.redirects,
             stats.accepted as f64 / stats.proposed.max(1) as f64,
             cache.reused,
+            cache.replayed,
             cache.stored,
             cache.invalid,
             cache.shared_kv_bytes,
@@ -396,6 +351,8 @@ pub fn run(args: Run) -> Result<()> {
             cache.lookup.as_secs_f64() * 1e3,
             cache.restore.as_secs_f64() * 1e3,
             cache.store.as_secs_f64() * 1e3,
+            cache.write_behind.as_secs_f64() * 1e3,
+            cache.write_wait.as_secs_f64() * 1e3,
         );
         let text = if args.ids_stdin || args.raw {
             tok.decode(&generated)?

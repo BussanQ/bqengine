@@ -365,3 +365,8 @@ mod tests {
         assert_eq!(alphabet().len(), 256);
     }
 }
+
+mod codec;
+mod template;
+pub use codec::Codec;
+pub use template::Rendered;

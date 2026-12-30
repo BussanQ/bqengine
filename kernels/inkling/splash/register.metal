@@ -6,6 +6,22 @@ using namespace metal;
 
 // The eight-row X^T table of the Apple9 GGUF register kernel (LinearInput::Table16, laid out in metal/abi/Gguf.h):
 // a 64-input span's values in xt_offset order, and row-minor sums of every 32 inputs and seeds of every 16.
+// The two targets share this implementation and differ in hidden size
+// and in the format of the unrounded vocabulary logits.
+#ifdef BQ_QWEN_TILES
+constant constexpr uint kJointWidth = 2048, kLogitFormat = GGUF_FMT_Q6K, kRouterWidth = 256;
+#else
+constant constexpr uint kJointWidth = 2304, kLogitFormat = GGUF_FMT_IQ4XS, kRouterWidth = 128;
+#endif
+// The PLE gate consumes native BF16 planes. Other consumers keep
+// FP32 slots so they can share buffers with the ordinary GGUF path.
+// The matrix prefill epilogue always rounds. Only the register kernel
+// returns unrounded vocabulary logits.
+template<class F, bool Decode>
+inline void projection_store(device float *out, ulong at, float v) {
+  if (F::Id == GGUF_FMT_BF16) ((device bfloat *)out)[at] = bfloat(v);
+  else out[at] = Decode && F::Id == kLogitFormat ? v : float(bfloat(v));
+}
 namespace gguf_sg {
 
 // Zero-point formats enter the MMA as 160 + code - zero, exact in bf16, so their chains start from -160 times the
@@ -283,8 +299,7 @@ inline void decode(device const bfloat *table, device const float *sums, device 
   }
   const uint column0 = p.out_offset + tg.x * GGUF_TILE_COLUMNS, stride = p.out_stride;
   const auto store = [&](uint row, uint column, float v) {
-    if (row < p.live) out[ulong(row) * stride + column0 + column] =
-        F::Id == GGUF_FMT_IQ4XS ? v : float(bfloat(v));
+    if (row < p.live) projection_store<F,true>(out, ulong(row) * stride + column0 + column, v);
   };
   // Partials [lane][split][8 rows][columns], a counter per tile of destination columns: segments never share one.
   const auto partial = [&](uint s, uint row, uint column) {
@@ -403,10 +418,13 @@ kernel void ink_matrix_##SUFFIX(device uchar *w [[buffer(0)]], device bfloat *x 
   const uint col=at.x*64,row=min(whole,at.y)*48+(at.y-min(whole,at.y))*32; \
   x+=(p[3]+row)*p[0]; \
   gguf_prefill_group<F>(at.y<whole,x,w,w+p[5],w+p[6],p[0],col,scratch,lut,lane,sg, \
-    [&](uint i,uint j,float v){if(row+i<p[4])out[(row+i)*p[2]+col+j]=float(bfloat(v));}); \
+    [&](uint i,uint j,float v){if(row+i<p[4])projection_store<F,false>(out,(row+i)*p[2]+col+j,v);}); \
 }
 
 #define INK_PROJECTION(F,S) INK_REGISTER(F,S) INK_PREFILL(F,S)
+#ifdef BQ_QWEN_TILES
+INK_PROJECTION(FmtBF16, bf16)
+#endif
 INK_PROJECTION(FmtQ80, q80)
 INK_PROJECTION(FmtQ4K, q4k)
 INK_PROJECTION(FmtQ5K, q5k)
@@ -434,7 +452,7 @@ inline void ink_join(device const bfloat *table,device const float *sums,
   const auto run=[&](auto fmt) __attribute__((always_inline)){
     using F=decltype(fmt);
     gguf_sg::decode<F,1>(table,sums,w,w+desc[1],w+desc[2],y,partials+offset*8*p[0],counters+offset/64,
-                         GgufDecodeParams{2304,p[0],desc[0],0,p[1]},uint2(group.x-offset/64,group.y),
+                         GgufDecodeParams{kJointWidth,p[0],desc[0],0,p[1]},uint2(group.x-offset/64,group.y),
                          tid,sg,lane,nullptr,reinterpret_cast<threadgroup gguf_sg::Coef<F> *>(coefs),arrival);
   };
   if(desc[3]==A::Id)run(A());

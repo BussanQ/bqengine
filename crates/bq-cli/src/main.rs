@@ -8,13 +8,15 @@ use clap::{Args, Parser, Subcommand};
 #[cfg(target_os = "macos")]
 mod bench;
 #[cfg(target_os = "macos")]
+mod request;
+#[cfg(target_os = "macos")]
 mod run;
 
 #[derive(Parser)]
 #[command(
     name = "bqengine",
     version,
-    about = "BQEngine 本地 Qwen4 / Inkling 推理与 Metal 基准"
+    about = "BQEngine 本地推理库、请求校验与 Metal 基准"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -23,6 +25,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[cfg(target_os = "macos")]
+    /// 列出内置模型家族与默认草稿
+    Models,
+    #[cfg(target_os = "macos")]
+    /// 校验请求 JSON，不访问模型或网络
+    Validate(request::Input),
+    #[cfg(target_os = "macos")]
+    /// 检查本地模型、草稿和词表配置，不运行推理
+    Describe(request::Source),
+    #[cfg(target_os = "macos")]
+    /// 在进程内处理协议 JSON，支持流式输出和并发批次
+    Request(request::Run),
     /// 检测 Metal 设备，编译内核并校验一次矩阵向量乘法
     Doctor,
     /// 检查 GGUF 中可以用于基准测试的矩阵与专家栈
@@ -79,6 +93,14 @@ fn main() -> Result<()> {
 
 fn execute() -> Result<()> {
     match Cli::parse().command {
+        #[cfg(target_os = "macos")]
+        Command::Models => request::models(),
+        #[cfg(target_os = "macos")]
+        Command::Validate(input) => request::validate(input),
+        #[cfg(target_os = "macos")]
+        Command::Describe(input) => request::describe(input),
+        #[cfg(target_os = "macos")]
+        Command::Request(args) => request::run(args),
         Command::Inspect { model } => {
             let file = Gguf::open(&model)?;
             let mut out = io::stdout().lock();

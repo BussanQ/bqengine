@@ -97,7 +97,7 @@ inline void project(device const bfloat *input, FloatProjection<T> projection, c
   float2 total = float2(0);
   for (uint s = 0; s < Splits; ++s) total += parts[(s * Fragments + f) * 32 + lane];
   device T *out = projection.output + ulong(row0 + row) * projection.out_stride + projection.out_offset + column;
-  if (p.columns != 128) total = float2(bfloat2(total));
+  if (p.columns != kRouterWidth) total = float2(bfloat2(total));
   out[0] = T(total.x);
   out[1] = T(total.y);
 }

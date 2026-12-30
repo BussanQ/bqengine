@@ -16,6 +16,9 @@ bq-tensor.workspace = true
 bq-tokenizer.workspace = true
 bq-cache.workspace = true
 clap.workspace = true
+bq-engine.workspace = true
+bq-api.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 bq-metal.workspace = true

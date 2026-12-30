@@ -2,7 +2,7 @@
 
 BQEngine 是面向 Apple Silicon 的 **Rust + Metal 底层推理引擎**，优先支持 Qwen4 和 DFlash2。
 
-V1.0 交付可独立编译、供其他程序调用的推理库，保留 CLI 用于本地推理、诊断和基准测试。界面、应用打包、安装和自动更新均由接入方负责。性能和输出质量继续按同配置的 Splash 1.9.3 验收。
+[V1.0 开发版](v1-engine.md)交付可独立编译、供其他程序调用的推理库，保留 CLI 用于本地推理、诊断和基准测试。界面、应用打包、安装和自动更新均由接入方负责。性能和输出质量继续按同配置的 Splash 1.9.3 验收。
 
 ## 一、项目定位
 
@@ -10,7 +10,7 @@ V1.0 交付可独立编译、供其他程序调用的推理库，保留 CLI 用�
 |---|---|
 | 项目名称 | BQEngine |
 | 开发目录 | `~/Documents/code/mydev/bqengine` |
-| 开发语言 | Rust + Metal Shading Language |
+| 开发语言 | Rust + Metal Shading Language，内置扩展图采用 C++20 与 Objective-C++ |
 | 对标项目 | [Splash 1.9.3](https://github.com/incoai/splash/releases/tag/1.9.3) |
 | 首要平台 | macOS Apple Silicon |
 | 首要模型 | Qwen4-35B-A3B |
@@ -56,7 +56,7 @@ BQEngine
 │   ├── 结构化输出
 │   └── 性能监控
 │
-├── 推理核心层（Rust）
+├── 推理核心层（Rust 和内置计算图）
 │   ├── 模型加载器
 │   ├── Tokenizer
 │   ├── Qwen4
@@ -65,7 +65,7 @@ BQEngine
 │   ├── 多模态处理
 │   └── 计算图执行器
 │
-├── 内存与缓存层（Rust）
+├── 内存与缓存层（Rust 和内置计算图）
 │   ├── 统一内存管理
 │   ├── KV Cache
 │   ├── Prefix Cache
@@ -87,7 +87,7 @@ BQEngine
 |---|---|
 | 核心语言 | Rust |
 | GPU 计算 | Metal、MSL |
-| Metal 调用 | objc2-metal |
+| Metal 调用 | objc2-metal 和内置 Objective-C++ 后端 |
 | 异步运行时 | Tokio |
 | CLI | Clap |
 | 数据序列化 | Serde |
@@ -98,9 +98,9 @@ BQEngine
 | 结构化生成 | llguidance |
 | 性能分析 | Instruments、Metal System Trace |
 
-**整个推理核心自主实现。** 运行时不依赖 Splash、llama.cpp、MLX 或 Python。MLX 4bit 指待支持的权重格式。
+**引擎独立构建和运行。** Rust 提供进程内 API、请求管理和直接 GGUF 执行路径。扩展模型、批处理和高级缓存保留从 Splash 1.9.3 直接移植的 C++20、Objective-C++ 与 Metal 源码，随 Cargo 静态构建。来源、修改和授权见[内置计算图说明](../crates/bq-models/native/README.md)。不依赖外部 Splash、llama.cpp、MLX 或 Python 运行时。MLX 4bit 是权重格式。
 
-GPU 计算内核使用 MSL 编写，主机端计算调度、模型实现、内存管理和引擎接口使用 Rust。
+GPU 内核使用 MSL。Rust 管理请求生命周期、输入、流式事件和取消。直接路径由 Rust 编排 GPU 命令。扩展路径通过进程内类型化接口调用批处理器、模型执行图和内存管理器。
 
 ---
 
@@ -119,7 +119,7 @@ Qwen4 采用混合注意力与 MoE 架构，对推理引擎的要求明显高于
 | Gated Residual | 门控残差融合 |
 | 长上下文 | 分页缓存与 SSD 扩展 |
 | 思考模式 | 支持 reasoning_effort |
-| 多模态 | 后续支持图片、PDF |
+| 多模态 | 匹配视觉投影后接收图片和 PDF，效果待实测 |
 | Tokenizer | 原生兼容 Qwen4 分词及对话模板 |
 
 ### 首批模型
@@ -175,7 +175,7 @@ Qwen4 主模型并行验证
 ### 核心功能
 
 - 自动识别主模型并匹配草稿模型。
-- 自动下载缺失草稿，支持本地路径和离线加载。
+- 默认离线查找本地路径和缓存。启用自动下载时获取缺失草稿，支持指定提交和完整性校验。
 - 校验主模型与草稿模型的结构、层数和隐藏状态兼容性。
 - 支持动态验证行数。
 - 支持候选树并行验证。
@@ -195,7 +195,7 @@ Splash 已经具备动态验证行数和候选树验证能力，需要完整覆�
 
 因此从第一阶段开始就进行性能对照。
 
-### 1. Metal 自研计算内核
+### 1. Metal 计算内核
 
 重点实现以下算子。
 
@@ -337,7 +337,7 @@ Qwen4 的 PLE 表需要重点优化，上游也采用 SSD 按需读取方式降�
 
 ### Rust 推理 API
 
-接入方在进程内调用引擎。以下为规划中的接口能力，实际进度见[开发记录](./task.md)。
+接入方在进程内调用引擎。使用方法见[引擎接入指南](./v1-engine.md)，验证范围见[开发记录](./task.md)。
 
 | 能力 | 引擎职责 |
 |---|---|
@@ -349,7 +349,7 @@ Qwen4 的 PLE 表需要重点优化，上游也采用 SSD 按需读取方式降�
 
 ### 协议适配
 
-计划适配 OpenAI Chat Completions、Responses 和 Anthropic Messages 等请求、流式事件与用量字段。宿主程序负责 HTTP 或 Unix Socket 监听、认证和 SSE 传输。BQEngine 本身无需监听网络端口。
+`bq-api` 适配 OpenAI Chat Completions、Responses 和 Anthropic Messages 的请求、流式事件与用量字段。宿主程序负责 HTTP 或 Unix Socket 监听、认证和 SSE 传输。BQEngine 本身无需监听网络端口。
 
 ### 本地命令行
 
@@ -387,10 +387,9 @@ bqengine/
 │   ├── bq-ops/              # 推理算子
 │   ├── bq-formats/          # GGUF、Safetensors
 │   ├── bq-tokenizer/        # 分词与对话模板
-│   ├── bq-models/           # 模型架构
-│   │   ├── qwen4/
-│   │   ├── qwen38/
-│   │   └── ...
+│   ├── bq-models/           # 架构、资源和调度桥接
+│   │   ├── bridge/
+│   │   └── native/          # bq-graph-sys 和内置 Metal 计算图
 │   ├── bq-dflash/           # DFlash2 推测解码
 │   ├── bq-sampling/         # 采样器
 │   ├── bq-cache/            # 多级缓存
@@ -430,7 +429,7 @@ bqengine/
 | V0.8 | 图片、PDF、视频等多模态 | 对齐上游对应模型能力 |
 | V1.0 | 底层推理引擎发布验收 | V0.1 至 V0.8 的引擎能力齐备，推理库可独立集成，逐场景通过第六节性能与质量验收 |
 
-最终还需要覆盖 Splash 支持的 Qwen3.8、Qwen3.6、Qwen3.5、Muse Glimmer、Mistral 5 Nano、Inkling 2 和 Flint 等模型家族，以及相应的高级缓存和模型适配器能力。[上游模型支持清单](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/docs/models.md)
+以上验收还需覆盖 Qwen3.8、Qwen3.6、Qwen3.5、Muse Glimmer、Mistral 5 Nano、Inkling 2 和 Flint，以及各自适用的缓存和适配器能力。[上游模型支持清单](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/docs/models.md)
 
 ---
 

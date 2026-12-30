@@ -1,6 +1,6 @@
 //! Only live activations scale with the prefill chunk. The quadratic DeltaNet
 //! state has one slot in ordinary decode or a small rollback ring for verification.
-use super::{gpu::Gpu, BATCH, VOCAB};
+use super::{gpu::Gpu, VOCAB};
 use crate::Buffer;
 use anyhow::Result;
 
@@ -8,15 +8,40 @@ use anyhow::Result;
 // in a layer, routed expert results can reuse the same storage.
 pub(super) const ATTN_ROWS: usize = 128;
 pub(super) const INDEX_ROWS: usize = 256;
-pub(super) const SLOTS: usize = 8;
+pub(super) use bq_dflash::SLOTS;
 // A linear history verification keeps the initial state plus the last seven
 // rows. For an early rejection, replay only the first eight DeltaNet inputs.
-pub(super) const HISTORY_ROWS: usize = 2 * SLOTS - 1;
+pub(super) use bq_dflash::HISTORY_ROWS;
 pub(super) const DELTA: usize = 32 * 128 * 128;
 pub(super) const KV: usize = 1152;
+// One correction per head and group of eight state rows. The second
+// matrix is the state just before the last incomplete triangular solve.
+// During decoding that space is free for the (much smaller) pending tape.
+pub(super) const BLOCK: usize = 16;
+// At most two rows per expert on average, the GGUF column kernel's
+// capacity: 256 experts, 8 routes per token. Larger prompts keep one
+// accumulation order regardless of an expert crossing this boundary.
+pub(super) const SHORT_PROMPT: usize = 2 * 256 / 8;
+pub(super) fn prompt_tail(pos: usize) -> usize {
+    if pos <= SHORT_PROMPT {
+        pos
+    } else {
+        pos % BLOCK
+    }
+}
+pub(super) const MATRIX: usize = DELTA + 32 * 16;
+#[derive(Default, Clone, Copy)]
+pub(super) struct TiledDelta {
+    pub pending: u32,
+    pub prompt: bool,
+    pub tail: usize,
+}
 pub(super) struct State {
     pub slots: usize,
     pub delta_offset: usize,
+    // Packed Qwen4 keeps a single committed matrix per layer. A bit names
+    // an accepted row on its update tape, excluding the committed anchor.
+    pub tiled: Option<TiledDelta>,
     pub delta: Vec<Buffer>,
     pub conv: Vec<Buffer>,
     pub kv: Vec<Buffer>,
@@ -43,7 +68,15 @@ impl State {
         Ok(Self {
             slots,
             delta_offset: 0,
-            delta: buffers(30, slots * DELTA)?,
+            tiled: g.qwen_tiles().then(TiledDelta::default),
+            delta: buffers(
+                30,
+                if g.qwen_tiles() {
+                    2 * MATRIX
+                } else {
+                    slots * DELTA
+                },
+            )?,
             conv: buffers(30, super::CONV_RING * 8192)?,
             kv: buffers(10, rows * KV * kv_bytes / 4)?,
             ple: g.floats(super::CONV_RING * 8192)?,
@@ -89,6 +122,12 @@ impl State {
     }
 }
 
+pub(super) struct Rotary {
+    pub target: Buffer,
+    pub draft: Buffer,
+    pub table: Buffer,
+}
+
 pub(super) struct Work {
     pub hidden: Buffer,
     pub ple: Buffer,
@@ -106,6 +145,7 @@ pub(super) struct Work {
     pub value: Buffer,
     pub index_k: Buffer,
     pub query: Buffer,
+    pub rotary: Option<Rotary>,
     pub scratch: Buffer,
     pub selected: Buffer,
     pub route_groups: Buffer,
@@ -117,7 +157,7 @@ pub(super) struct Work {
     pub gated: Buffer,
     pub shared: Buffer,
     pub shared_weight: Buffer,
-    pub delta_inputs: Buffer,
+    pub delta_inputs: Option<Buffer>,
     pub top: Buffer,
     pub rank: [Buffer; 2],
     pub dynamic: Buffer,
@@ -131,8 +171,9 @@ impl Work {
     }
 
     pub fn new(g: &Gpu, capacity: usize) -> Result<Self> {
-        let buf = |width| g.floats(BATCH * width);
-        let act = |width| g.floats(BATCH * width * g.activations.bytes() / 4);
+        let batch = g.qwen_batch();
+        let buf = |width| g.floats(batch * width);
+        let act = |width| g.floats(batch * width * g.activations.bytes() / 4);
         let blocks = capacity.div_ceil(4);
         // Reuse these shared allocations in disjoint phases. The encoder
         // is serial. No reader is live after its phase. In particular:
@@ -161,15 +202,29 @@ impl Work {
             value: output,
             index_k: buf(128)?,
             query: norm.clone(),
+            rotary: if g.qwen_tiles() {
+                // The reference rounds each power to FP32 before taking its reciprocal.
+                let freq: [f32; 64] =
+                    std::array::from_fn(|i| 1.0 / 10_000_000_f64.powf(i as f64 / 64.) as f32);
+                let target: [f32; 32] = std::array::from_fn(|i| freq[i * 2]);
+                Some(Rotary {
+                    target: g.metal.upload(&target)?,
+                    draft: g.metal.upload(&freq)?,
+                    table: buf(128)?,
+                })
+            } else {
+                None
+            },
             scratch: g.floats(
                 (ATTN_ROWS * 16 * 17 * 258)
-                    .max(BATCH * 8 * 2048)
+                    .max(batch * 8 * 2048)
                     .max(HISTORY_ROWS * VOCAB)
                     .max(INDEX_ROWS * blocks),
             )?,
-            selected: buf(512)?,
+            // At most 4 * 513 entries and the count per four-row list.
+            selected: buf(if g.qwen_tiles() { 528 } else { 512 })?,
             // A group contains at most 32 assignments, padded once per expert.
-            route_groups: g.floats(BATCH * 8 + 256 * 31)?,
+            route_groups: g.floats(batch * 8 + 256 * 31)?,
             route_sizes: g.floats(8)?,
             experts: buf(8)?,
             weights: buf(8)?,
@@ -178,7 +233,10 @@ impl Work {
             gated: norm,
             shared: up,
             shared_weight: buf(1)?,
-            delta_inputs: g.floats(30 * SLOTS * (8192 + 64))?,
+            // The tiled history path verifies at most eight rows at once.
+            delta_inputs: (!g.qwen_tiles())
+                .then(|| g.floats(30 * SLOTS * (8192 + 64)))
+                .transpose()?,
             rank: [
                 g.floats(8 * VOCAB.div_ceil(256) * 16 * 2)?,
                 g.floats(8 * VOCAB.div_ceil(256) * 16 * 2)?,
@@ -204,6 +262,7 @@ mod tests {
         let mut state = State {
             slots: 8,
             delta_offset: 0,
+            tiled: None,
             delta: vec![g.floats(8 * DELTA)?],
             conv: vec![],
             kv: vec![],

@@ -1,4 +1,5 @@
 """Test report validation and paired statistics without loading a model."""
+import ctypes
 import hashlib
 import io
 import json
@@ -6,13 +7,16 @@ from pathlib import Path
 from types import SimpleNamespace
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from compare import bq_request, bq_settings, identity, manifest, measurements, model_files, short_prompt, summarize
+from compare import (FIELD_TASK, bq_request, bq_settings, cache_seed, field_notes, identity, inputs,
+                     manifest, measurements, model_files, process_peak, short_prompt, summarize)
 from draft_gain import summarize as draft_summary
 from fixed_rows import prediction_differences, retained_tokens, summarize as fixed_summary
 from quality import CASES, answer_prefix, answer_text, grade, scores
 from report import (check_identity, check_runtime, compare_builds, read_pairs, read_quality,
                     read_report, same_build, verification_summary)
+import seed_sweep
 
 
 def config():
@@ -26,6 +30,35 @@ def config():
 
 
 class ReportTests(unittest.TestCase):
+    def test_process_peak_rechecks_inconsistent_counters_without_guessing(self):
+        def read(pid, version, ptr):
+            self.assertEqual((pid, version), (42, 4))
+            info = ctypes.cast(ptr, ctypes.POINTER(ctypes.c_uint64))
+            info[9], info[30] = next(samples)
+            return 0
+
+        proc = SimpleNamespace(proc_pid_rusage=read)
+        samples = iter([(100, 90), (100, 114)])
+        self.assertEqual(process_peak(proc, 42), 114)
+        samples = iter([(0, 90), (110, 109), (10, 110)])
+        with self.assertRaisesRegex(RuntimeError, 'invalid Darwin footprint counters'):
+            process_peak(proc, 42)
+
+    def test_field_notes_keep_the_english_question_and_never_restart_the_record_numbers(self):
+        args = SimpleNamespace(bin='test', model='test', tokens=520, case='en')
+
+        def tokenize(cmd):
+            text = cmd[-1]
+            if text == FIELD_TASK:
+                return b'[810,811]'
+            return json.dumps([int(line.split()[1].rstrip(':')) for line in text.splitlines()]).encode()
+
+        with patch('compare.sp.check_output', side_effect=tokenize):
+            self.assertEqual(inputs(args), (list(range(128)) * 5)[:518] + [810, 811])
+            args.case = 'en-notes'
+            self.assertEqual(inputs(args), list(range(1, 519)) + [810, 811])
+        self.assertEqual(field_notes(1, 16), field_notes(1, 5) + field_notes(6, 11))
+
     def test_fixed_tree_checks_next_token_on_retained_rows_including_last_anchor(self):
         tree = dict(origin=512, tokens=list(range(8)), parents=[0, 0, 0, 1, 3, 2, 2, 5], retained_rows=[0, 2, 5])
         # The first retained row predicts output 2, and the last one predicts
@@ -39,6 +72,15 @@ class ReportTests(unittest.TestCase):
         scores[5] = 11
         with self.assertRaises(RuntimeError):
             prediction_differences(data)
+
+    def test_fixed_tree_vocabulary_includes_qwen_special_tokens(self):
+        tree = dict(origin=512, tokens=[248319] + list(range(7)), parents=[0] * 8, retained_rows=[0])
+        self.assertEqual(retained_tokens([tree], 512, 248320), [248319])
+        with self.assertRaisesRegex(RuntimeError, 'valid token'):
+            retained_tokens([tree], 512)
+        tree['tokens'][0] = 248320
+        with self.assertRaisesRegex(RuntimeError, 'valid token'):
+            retained_tokens([tree], 512, 248320)
 
     def test_fixed_tree_checks_paths_and_recomputes_paired_gpu_time(self):
         tree = dict(origin=512, tokens=list(range(8)), parents=[0, 0, 0, 1, 3, 2, 2, 5], retained_rows=[0, 2, 5])
@@ -89,6 +131,40 @@ class ReportTests(unittest.TestCase):
 
             self.assertEqual(check(lines)[1]['pairs'], 10)
             self.assertEqual(read_pairs(path)[2], pairs[3:])
+            sampled = dict(c, temperature=.65)
+            sweep = [dict(pairs[3], seed=i, order=seed_sweep.order(i)) for i in range(1, 17)]
+            stats = seed_sweep.summarize(sampled, pairs[3], sweep)
+            self.assertEqual((stats['pairs'], stats['same_text'], stats['faster_decode']), (16, 16, 0))
+            for invalid in (sweep[:-1], [sweep[1], *sweep[1:]],
+                            [dict(sweep[0], order=sweep[1]['order']), *sweep[1:]],
+                            [dict(sweep[0], splash=dict(sweep[0]['splash'], text='other')), *sweep[1:]]):
+                with self.assertRaises(RuntimeError):
+                    seed_sweep.summarize(sampled, pairs[3], invalid)
+            invalid = dict(pairs[0]['bq'], engine=dict(pairs[0]['bq']['engine'], write_behind_ms=2., write_wait_ms=0.))
+            with self.assertRaisesRegex(RuntimeError, 'unexpected background write'):
+                check([lines[0], dict(pairs[0], bq=invalid), *lines[2:]])
+            with self.assertRaisesRegex(RuntimeError, 'cache prefix'):
+                check([{'config': dict(c, cache_prefix_tokens=1)}, *lines[1:]])
+            tokens = [1, 2] * 32
+            hot_config = dict(c, cache='hot', tokens=64, context=128, ids=tokens, cache_prefix_tokens=32,
+                              cache_seed_ids=cache_seed(tokens, 32, 'hot'))
+            self.assertEqual(hot_config['cache_seed_ids'], tokens[:32] + [2])
+            partial = []
+            for pair in pairs:
+                saved = pair.copy()
+                for name in ('bq', 'splash'):
+                    row = pair[name]
+                    saved[name] = dict(row, prompt=64, cached=32, source='memory', prefill_tok_s=256.,
+                                       runtime=dict(row['runtime'], max_context=128),
+                                       engine=dict(row['engine'], prompt_tokens=64, cache='memory', cached_tokens=32))
+                partial.append(saved)
+            hot = [{'config': hot_config}, *partial, {'summary': summarize(partial[3:])}]
+            self.assertEqual(check(hot)[1]['pairs'], 10)
+            with self.assertRaisesRegex(RuntimeError, 'inconsistent cache seed'):
+                check([{'config': dict(hot_config, cache_seed_ids=tokens[:33])}, *hot[1:]])
+            partial[0]['splash']['cached'] = 31
+            with self.assertRaisesRegex(RuntimeError, 'cached prefix length'):
+                check(hot)
             with self.assertRaises(RuntimeError):
                 check(lines[:-1])
             for name, key, value in [('bq', 'accepted', '3'), ('splash', 'accepted_draft_tokens', -1),
@@ -114,6 +190,13 @@ class ReportTests(unittest.TestCase):
                             engine=dict(cycles=cycles, drafted_tokens=11, accepted_draft_tokens=4))))
         self.assertEqual(verification_summary(pairs, 'bq'), dict(cycles=4, proposed=9, accepted=3, cycle_ms=10))
         self.assertEqual(verification_summary(pairs, 'splash'), dict(cycles=4, proposed=11, accepted=4, cycle_ms=10))
+        for row, count in zip(pairs, (2, 5, 8)):
+            row['bq']['engine']['target_passes'] = str(count)
+        self.assertEqual(verification_summary(pairs, 'bq'),
+                         dict(cycles=4, proposed=9, accepted=3, cycle_ms=10, target_passes=5, target_pass_ms=8))
+        pairs[0]['bq']['engine']['target_passes'] = '3'
+        with self.assertRaisesRegex(RuntimeError, 'target pass count'):
+            verification_summary(pairs, 'bq')
 
     def test_revision_comparison_checks_the_workload_and_exposes_different_outputs(self):
         def report(c, duration, text, cycles, cached=0):
@@ -180,6 +263,13 @@ class ReportTests(unittest.TestCase):
                 return read_quality(path)
 
             self.assertEqual(check(data)[1]['code']['target'], 3)
+            bq = dict(family='Qwen4-35B-A3B', draft='dflash2-bf16', activations='bf16', kv='bf16',
+                      state='fp32', qwen_kernels='tiled', draft_projection='af4g64', mapped_expert_bytes='0')
+            runtime = dict(bq=bq, target=dict(bq, draft='off', draft_projection='off'), splash={})
+            self.assertEqual(check(dict(data, runtime=runtime))[1]['code']['target'], 3)
+            runtime['target']['qwen_kernels'] = 'standard'
+            with self.assertRaisesRegex(RuntimeError, 'answer runtime settings'):
+                check(dict(data, runtime=runtime))
             with self.assertRaises(RuntimeError):
                 check(dict(data, results=items[:-1]))
             with self.assertRaises(RuntimeError):
@@ -189,6 +279,24 @@ class ReportTests(unittest.TestCase):
                 bad = dict(items[0], **{name: dict(items[0][name], **fields)})
                 with self.assertRaises(RuntimeError):
                     check(dict(data, results=[bad, *items[1:]]))
+
+    def test_qwen_layout_checks_family_precision_and_draft_projection(self):
+        settings = SimpleNamespace(rows='all', activations='bf16', context=8192, memory=27648, family='Qwen4-35B-A3B')
+        ready = (b'ready family=Qwen4-35B-A3B draft=dflash2-bf16 verify_rows=all activations=bf16 '
+                 b'kv=bf16 state=fp32 max_context=8192 ple_bytes=33554432 metal_limit_bytes=28991029248')
+        bq_settings(settings, ready)
+        bq_settings(settings, ready + b' qwen_kernels=standard draft_projection=bf16')
+        tiled = ready + b' qwen_kernels=tiled draft_projection=af4g64 mapped_expert_bytes=0'
+        bq_settings(settings, tiled)
+        bq_settings(settings, tiled.replace(b'dflash2-bf16', b'off').replace(b'af4g64', b'off'), target_only=True)
+        for bad in (tiled.replace(b'af4g64', b'bf16'), tiled.replace(b'qwen_kernels', b'inkling_kernels'),
+                    tiled + b' inkling_kernels=tiled', ready + b' draft_projection=af4g64',
+                    tiled.replace(b'mapped_expert_bytes=0', b'mapped_expert_bytes=1')):
+            with self.assertRaisesRegex(RuntimeError, 'Qwen4'):
+                bq_settings(settings, bad)
+        settings.activations = 'fp32'
+        with self.assertRaisesRegex(RuntimeError, 'tiled'):
+            bq_settings(settings, tiled.replace(b'activations=bf16', b'activations=fp32'))
 
     def test_inkling_family_has_no_ple_and_requires_all_visits(self):
         c = dict(config(), family='Inkling-2-Mini')
@@ -285,6 +393,12 @@ class ReportTests(unittest.TestCase):
             return dict(r, confirmed_ids=[1, 2, 3], runtime=runtime)
 
         rows = [dict(round=i, off=row(False), on=row(True)) for i in range(-3, 10)]
+        self.assertEqual(draft_summary(c, rows)['decode_speedup'], 2.)
+        rows[0]['off']['engine']['target_passes'] = 1
+        with self.assertRaisesRegex(RuntimeError, 'target passes'):
+            draft_summary(c, rows)
+        rows[0]['off']['engine']['target_passes'] = 2
+        rows[0]['on']['engine']['target_passes'] = 1
         self.assertEqual(draft_summary(c, rows)['decode_speedup'], 2.)
         rows[0]['on']['confirmed_ids'][0] = 42
         with self.assertRaisesRegex(RuntimeError, 'confirmed_ids'):

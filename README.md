@@ -1,14 +1,31 @@
 # BQEngine
 
-BQEngine 专注于 Apple Silicon 上的 Rust + Metal 底层推理。V1.0 规划交付可独立集成的 Rust 推理库，保留 CLI 用于本地推理、诊断和基准测试。界面、网络服务、安装和更新由宿主程序负责。
+BQEngine 是面向 Apple Silicon 的本地推理库和 CLI。Rust 负责宿主接口、请求管理、分词、约束、协议和媒体处理。项目保留直接调度 Metal 的 Rust 单流实现，并内置从 Splash 1.9.3 移植的扩展计算图和批处理代码。构建和运行都不需要外部 Splash、MLX 或 Python。
 
-**当前是实验版本，未通过 V0.4 单请求和 V0.5 长上下文性能验收。** 已支持本地 GGUF 文本生成、DFlash2 推测解码与多级前缀缓存。已测 Qwen4 `UD-Q4_K_XL` 和 Inkling-2-Mini `UD-IQ1_S`，两者各配自己的 BF16 DFlash2。其他模型、量化和 MLX 路径需单独验证。见[技术方案](docs/BQEngine-技术方案-v1.0.md)与[开发记录和实测数据](docs/task.md)。
+**当前为 `1.0.0-dev`。** V1.0 开发版已接入并发 API、九个模型变体、GGUF 和 Safetensors、草稿匹配、结构化输出、工具参数和多模态输入。本轮未执行模型推理。此前的 Qwen4 XL 和 Inkling IQ1_S 数据只对应原有路径。正式版待逐场景性能与质量验收。
+
+[开发版接入指南](docs/v1-engine.md) · [Rust 示例](crates/bq-engine/examples/stream.rs) · [技术方案](docs/BQEngine-技术方案-v1.0.md) · [任务与实测](docs/task.md) · [内置源码及许可](THIRD_PARTY_NOTICES.md)
+
+## 快速开始
+
+使用满足扩展计算图要求的 Apple Silicon Mac、macOS 26.4 或更高版本、Apple GPU 家族 9 或以上、稳定版 Rust 与 Xcode 命令行工具。首次构建需要获取 Cargo 依赖。下列命令不使用模型。
+
+```sh
+cargo build --release --locked -p bq-engine -p bq-cli
+target/release/bqengine models
+printf '%s\n' '{"input":"你好"}' | target/release/bqengine validate --protocol responses
+```
+
+`bqengine describe` 检查主模型、视觉组件与草稿的本地张量布局。`bqengine request` 和 `bq_engine::Engine` 共享并发、流式和多模态路径。`bqengine run` 保留直接 GGUF 单流路径及原基准协议。模型文件和缓存选项见[引擎指南](docs/v1-engine.md)。
 
 ## 无模型自检
 
-使用 Apple Silicon Mac、可用的 Metal 设备和稳定版 Rust/Cargo。首次构建需要获取 Cargo 依赖。内核源码嵌入二进制，由系统 Metal 运行时编译，不调用 `xcrun metal`，也不会下载模型。
+内核源码嵌入二进制，由系统 Metal 运行时编译。下面是按模块运行的检查。
 
 ```sh
+cargo test -p bq-engine --lib fixtures
+cargo test -p bq-api --lib
+cargo test -p bq-dflash --lib
 cargo test -p bq-cache --lib
 cargo test -p bq-metal --lib text:: -- --test-threads=1
 cargo run --release -- doctor
@@ -106,6 +123,16 @@ python3 -B benchmarks/quality.py --model "$MODEL" --draft "$DRAFT" --rows all \
 
 ## Qwen4 本地生成与缓存
 
+Qwen4-35B-A3B UD-Q4_K_XL 已接入 [Splash 1.9.3 的 Metal 分块实现](kernels/qwen4/splash/README.md)。和 Inkling 共享 GGUF 投影与候选选择，使用独立的循环状态、稀疏注意力和专家内核。[性能与验证记录](docs/qwen4-splash.md)同时给出实际请求和固定候选树的结果。
+
+| `--qwen-kernels` | 行为 |
+|---|---|
+| `auto`（默认） | 使用 BF16 激活与 KV，模型各层符合 XL 布局，设备支持 macOS 26 及以上、Metal 4 与 Apple9 双元素矩阵布局时启用分块内核。其他配置使用标准实现 |
+| `tiled` | 强制启用分块内核。条件不满足时明确报错 |
+| `standard` | 保留原来的投影、草稿和采样路径，可在相同的 BF16 配置下对照 |
+
+**默认激活仍是 FP32。** 按下面的示例传入 `--activations bf16`，查看启动行中的 `qwen_kernels=tiled`。草稿文件是 BF16，分块路径在内存中将草稿投影转为 AF4G64，日志为 `draft_projection=af4g64`。两个内核的快照目录按配置隔离。
+
 ```sh
 cargo build --workspace --release --locked
 BQ=./target/release/bqengine
@@ -113,21 +140,23 @@ MODEL=/path/to/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
 DRAFT=/path/to/Qwen4-35B-A3B-Dflash2
 
 "$BQ" tokenize --model "$MODEL" --chat --prompt '1+1等于几？只输出数字。'
-"$BQ" run --model "$MODEL" --draft "$DRAFT" --verify-rows auto \
+"$BQ" run --model "$MODEL" --draft "$DRAFT" --activations bf16 --kv-format bf16 --verify-rows auto \
   --prompt '1+1等于几？只输出数字。' --max-tokens 32 --max-memory-mib 27648
 
 # 同一进程内依次执行两个独立请求；再次运行整条命令测试跨进程 SSD 恢复。
-"$BQ" run --model "$MODEL" --draft "$DRAFT" --raw --max-tokens 64 \
+"$BQ" run --model "$MODEL" --draft "$DRAFT" --activations bf16 --kv-format bf16 --raw --max-tokens 64 \
   --prompt 'The capital of France is' --prompt 'The capital of France is' \
   --prefix-mib 384 --ssd-dir ./target/prefix-cache --ssd-mib 384 --cache-salt demo
 ```
 
-- `run` 读取第一分片，其余分片需保留原文件名并放在同一目录。符合对齐条件的专家权重直接绑定 GGUF 只读映射，不能在运行期间改写或截断权重文件。加载日志中的 `mapped_expert_bytes` 是直接绑定的权重字节数。默认使用单轮对话模板；`--raw` 直接续写，`--trace` 输出 token ID 和 logit。`--temperature 0` 为贪心。正温度配合 `--seed` 在完整词表上采样。Metal 按 256 个词元分块汇总概率并定位累积分布区间，极小的次正规温度或落在边界附近的抽样回到 CPU 双精度累加。随机数按确认位置取得，同深度的候选共用一个随机数。
+- `run` 读取第一分片，其余分片需保留原文件名并放在同一目录。标准路径可以直接映射符合对齐条件的专家权重。分块路径重排量化权重，`mapped_expert_bytes=0`，常驻权重计入 Metal 分配。运行期间不要改写或截断模型文件。
+- 默认使用单轮对话模板。`--raw` 直接续写，`--trace` 输出 token ID 和 logit。`--temperature 0` 为贪心。正温度配合 `--seed` 在完整词表上采样。标准路径按累积概率采样，分块路径按位置和词元生成指数噪声，草稿排序共享部分噪声。同深度候选使用相同位置。切换内核、精度或采样方法可能改变输出。
 - 默认 `--draft auto` 查找模型旁的 `draft/`，或 `target/*.gguf` 同级的 `../draft/`。没有草稿目录时仅运行主模型；也可指定 `--draft off`。显式目录需含匹配的 `config.json` 和 BF16 `model.safetensors`。确认启动日志为 `draft=dflash2-bf16`，再比较 `--verify-rows auto` 和 `all`。
-- `all` 每轮最多验证 8 行草稿。`auto` 根据置信度缩短草稿树，也可从已确认的最近 8192 个 token 里复制候选。贪心模式下，含锚点的 13 个 token 匹配、且最近两次匹配的后续 14 个 token 完全一致时，可验证 15 行线性候选。所有候选都由主模型验证。`wide_copies` 记录这种批次的次数，`delta_replays` 记录早拒绝后重算循环状态的次数。
-- 输入（含模板）与 `--max-tokens` 之和不得超过 `--max-context`，默认 8192，当前最多 132096。KV 默认 BF16，可用 `--kv-format fp32`。投影输入默认 FP32，`--activations bf16` 将传入稠密和专家矩阵的激活存为 BF16。累加、残差流、循环状态和稀疏索引查询保持 FP32。切换激活精度可能改变输出，前缀缓存按精度隔离。`--max-memory-mib` 限制 Metal 分配，包含映射成 Metal 缓冲区的专家权重和页对齐开销。主机前缀缓存、其余文件页和进程开销另计。PLE 默认保留 65536 行，数据约 32 MiB。
-- RAM 前缀缓存和 SSD 缓存默认关闭，可独立启用。按模型、配置、`--cache-salt` 隔离，只复用完全相同的提示前缀，不保存生成结果。`--cache-step` 可另存中间检查点。SSD 目录包含提示 token 和模型状态，未加密，请使用私有目录；配额按每个命名空间的逻辑大小计算。看 `cache`、`cached_tokens` 和 `invalid_cache` 判断是否命中。
-- `lookup_ms` 含磁盘读取和校验，`restore_ms` 含 KV 扩容和状态导入，`store_ms` 累计本请求各检查点的导出和保存时间。这些时间已包含在首 token 延迟中。追加时 `shared_kv_bytes` 和 `ssd_prefix_bytes` 是复用的完整页逻辑字节数。
+- `all` 每轮最多验证 8 行。`auto` 可按置信度缩短候选树。分块路径合并历史后缀和神经草稿候选。贪心模式下，最近 8192 个 token 内含锚点的 13 个 token 匹配，且最近两次匹配的后续 14 个 token 完全一致时，还可验证 15 行线性候选。`wide_copies` 记录这种复制的次数。分块路径先验证 8 行，只有跨段预测命中且未停止才验证余下 7 行，每次实际验证计入 `cycles`。标准路径一次处理 15 行，`delta_replays` 记录早拒绝后重算循环状态的次数。
+- 输入（含模板）与 `--max-tokens` 之和不得超过 `--max-context`，默认 8192，当前最多 132096。KV 默认 BF16，可用 `--kv-format fp32`。投影输入默认 FP32，`--activations bf16` 将传入稠密和专家矩阵的激活存为 BF16。累加、残差流和循环状态保持 FP32。分块内核用 BF16 保存索引查询值，按 FP32 累加分数。切换激活精度可能改变输出，前缀缓存按精度隔离。`--max-memory-mib` 限制 Metal 分配，包含映射成 Metal 缓冲区的专家权重和页对齐开销。主机前缀缓存、其余文件页和进程开销另计。PLE 默认保留 65536 行，数据约 32 MiB。
+- RAM 前缀缓存和 SSD 缓存默认关闭，可独立启用。按模型、配置、`--cache-salt` 隔离，只复用完全相同的提示前缀，不保存生成结果。`--cache-step` 可另存中间检查点。SSD 目录包含提示 token 和模型状态，未加密，请使用私有目录；配额按每个命名空间的逻辑大小计算。看 `cache`、`cached_tokens` 和 `invalid_cache` 判断是否命中。分块路径完整命中无需重算。延长提示时为保持数值一致，会重算不超过 64 行的短前缀或较长前缀末尾未满 16 行的部分。`prefill_replayed_tokens` 累计本次请求重算的行数，包含中间检查点。
+- `lookup_ms` 含磁盘读取和校验，`restore_ms` 含 KV 扩容和状态导入，`store_ms` 记录首 token 前导出快照和同步保存的时间。追加时 `shared_kv_bytes` 和 `ssd_prefix_bytes` 是复用的完整页逻辑字节数。
+- Qwen4 CLI 将最后一份 SSD 快照的写入与解码重叠。工作线程只使用已导出的 CPU 数据，沿用校验、文件同步和原子替换。返回 `done` 前等待写入完成并检查错误。`write_behind_ms` 记录后台写入时间，`write_wait_ms` 记录收尾等待，后者已包含在总耗时内。Rust 的 `Session::begin` 保持同步，流式调用方可配对使用 `begin_streaming` 和 `finish_cache_write`。
 
 ## 单算子基准
 
@@ -202,15 +231,23 @@ python3 -B benchmarks/quality.py --model "$MODEL" --draft "$DRAFT" --rows all \
 
 `compare.py` 和 `quality.py` 默认让两端都使用 BF16 激活、BF16 KV、FP32 循环状态和 DFlash2。权重通过本地文件指定。正式报告包含 GGUF 各分片、草稿文件和配置的 SHA-256，计算摘要的时间放在请求计时之外。若要复现早期 FP32 对照，用 `--activations fp32` 切换 BQEngine，Splash 仍为 BF16。
 
+缓存测试默认重复完整提示，两个引擎实际复用的前缀长度可能不同。给 `compare.py` 加 `--cache hot --tokens 512 --cache-prefix-tokens 480` 可强制两端复用相同的 480 个位置。脚本先用共享前缀和一个不同的后续 ID 建立快照，再提交原始 512 个 ID。两边的实际命中量必须恰好等于指定值。SSD 续写也支持这一选项。
+
 `compare.py` 交替执行 3 轮预热和 10 轮测量。加 `--smoke` 只跑 1 对诊断，跳过大文件摘要。`--record-text` 额外保存内置提示的生成文本。BQEngine 走本地管道，Splash 走回环 SSE。结果保留每轮确认输出数、延迟、吞吐、缓存命中和内存口径，并列中位数、P95 和样本标准差。缓存命中时不计算两端预填速度比。单项中位数达标或输出摘要一致都不能代替完整的性能与质量验收。
 
 `quality.py` 使用中文、英文、代码和数学的定向小样本，去掉回答首尾空白后逐字比对。截断计为失败。用 `--group` 复测原题的单个类别。加 `--check-target` 会再启动关闭草稿的 BQEngine，对照确认输出的每个 ID 及文本。Inkling 的两端均在模板后加入相同的正文起始标记，按原始完成文本去掉末尾消息结束符再判分。该检查不执行生成的代码，也不评价开放式续写的整体质量。
 
-[Inkling 移植后实测](docs/task.md#inkling-2-mini-直接采用-splash-内核)和 [Qwen4 实测记录](docs/task.md#单请求对照记录)可离线复核，无需模型或 GPU。脚本检查分片清单、轮次、缓存来源、确认输出数、提议和接受数、文本摘要（若保存了文本）及吞吐公式，重新计算各场景统计值和标准答案得分。`--same-build` 要求同一批报告使用相同的二进制、机器、模型文件和精度。
+[Inkling 移植后实测](docs/task.md#inkling-2-mini-直接采用-splash-内核)和 [Qwen4 移植后实测](docs/task.md#qwen4-直接采用-splash-内核)可离线复核，无需模型或 GPU。脚本检查分片清单、轮次、缓存来源、确认输出数、提议和接受数、文本摘要（若保存了文本）及吞吐公式，重新计算各场景统计值和标准答案得分。`--same-build` 要求同一批报告使用相同的二进制、机器、模型文件和精度。
 
 `client_ms_per_cycle` 的计算方法是先将每条正式请求从收到首 token 到结束的时间除以该引擎报告的验证周期数，再取中位数。该值包括客户端传输及收尾时间。两个引擎的周期计数边界可能不同。
 
-要单独比较主模型验证，可以查看[固定 8 行候选的 GPU 计时](benchmarks/results/2026-12-29/inkling-iq1-s-splash-tiles/diagnostics/README.md#固定候选树后测主模型)。用 Splash 记录的 12 棵树固定候选、父节点和已提交的历史，分别统计草稿和主模型的 GPU 时间。`fixed_rows.py` 会离线核对输入、保留路径、真实预测摘要和每轮的测量值。实际生成速度使用上面的独立请求测试。
+BQEngine 的 `cycles` 统计验证草稿或历史候选的批次。当只剩一个输出位置时，主模型可以单独计算最后一个 token。`target_passes` 统计解码阶段全部主模型调用，包含这种收尾，不包含预填充和单独的循环状态回放。新版报告另列 `client_ms_per_target_pass`，用同一段客户端时间除以 `target_passes`。关闭草稿时 `cycles=0`，`target_passes` 仍会记录逐个 token 的主模型调用。
+
+要单独比较主模型验证，可以查看 [Qwen4](docs/qwen4-splash.md#固定-8-行候选树)和 [Inkling](benchmarks/results/2026-12-29/inkling-iq1-s-splash-tiles/diagnostics/README.md#固定候选树后测主模型)的 GPU 计时。用 Splash 记录的 12 棵树固定候选、父节点和已提交的历史，分别统计草稿和主模型的 GPU 时间。`fixed_rows.py` 会离线核对输入、保留路径、真实预测摘要和每轮的测量值。实际生成速度使用上面的独立请求测试。
+
+`seed_sweep.py` 用已记录文本的冷请求采样报告作输入，保留机器、构建、权重、提示和采样参数，依次替换为种子 1 到 16，每次交换两端的启动顺序。每个种子只测一对，用于观察结果对种子的敏感性。正式对照仍按同一种子重复测量。
+
+英文长提示提供两种前文。`--case en` 循环使用编号句子，`--case en-notes` 按编号生成不同的树种、地点和测量记录。两种输入保留相同的末尾问题。可用同一组长度、精度和采样参数分别运行 `compare.py` 和 `verify.py --single`，检查重复内容对生成速度的影响。
 
 `--baseline-dir` 按同名 JSONL 比较两个构建。除二进制摘要和开始时间外，配置和输入 ID 必须一致，BQEngine 的缓存来源和复用量也必须相同。报告同时显示新旧 BQEngine 的解码、每轮耗时和总耗时变化，以及逐轮文本和验证计数相同的次数。加 `--same-build` 可分别检查新旧两批构建的一致性。
 
@@ -218,14 +255,28 @@ python3 -B benchmarks/quality.py --model "$MODEL" --draft "$DRAFT" --rows all \
 BASE=benchmarks/results/2026-12-29/inkling-iq1-s-optimized
 RESULTS=benchmarks/results/2026-12-29/inkling-iq1-s-splash-tiles
 python3 -B benchmarks/report.py --same-build --baseline-dir "$BASE" "$RESULTS"/*.jsonl
-# 复核 Qwen4 时改用 RESULTS=benchmarks/results/2026-12-29/final
 python3 -B benchmarks/report.py --same-build "$RESULTS"/*.jsonl "$RESULTS"/quality-*.json
-# 仅 Inkling 的补充实验，离线验证分开进行。
+# Inkling 的补充实验。
 python3 -B benchmarks/draft_gain.py "$RESULTS/code-512-auto-cold.jsonl" \
   --check "$RESULTS/diagnostics/draft-gain.json"
 python3 -B benchmarks/fixed_rows.py "$RESULTS/diagnostics/fixed-rows.json"
 python3 -B benchmarks/report.py --baseline-dir "$RESULTS/diagnostics/prefill-before" \
   "$RESULTS/code-8192-all-cold.jsonl"
+
+# 本机保留原始报告时，按同一版本核对 Qwen4 和它的补充实验。
+RESULTS=benchmarks/results/2026-12-29/qwen4-xl-splash-tiles
+python3 -B benchmarks/report.py --same-build "$RESULTS"/*.jsonl "$RESULTS"/quality-*.json \
+  "$RESULTS/diagnostics/matched-480.jsonl" "$RESULTS/diagnostics/matched-8160.jsonl" \
+  "$RESULTS/diagnostics/en-notes-32768-auto-cold.jsonl"
+python3 -B benchmarks/report.py --same-build --baseline-dir "$RESULTS/pre-index" "$RESULTS"/*.jsonl
+python3 -B benchmarks/report.py --same-build --baseline-dir "$RESULTS/before" "$RESULTS"/*.jsonl
+python3 -B benchmarks/fixed_rows.py "$RESULTS/diagnostics/fixed-8.json"
+python3 -B benchmarks/draft_gain.py "$RESULTS/code-512-auto-cold.jsonl" \
+  --check "$RESULTS/diagnostics/draft-gain.json"
+python3 -B benchmarks/draft_gain.py "$RESULTS/zh-512-auto-cold-sampled.jsonl" \
+  --check "$RESULTS/diagnostics/draft-gain-zh.json"
+python3 -B benchmarks/seed_sweep.py "$RESULTS/zh-512-auto-cold-sampled.jsonl" \
+  --check "$RESULTS/diagnostics/sampling-1-16.jsonl"
 ```
 
 Darwin 进程物理占用统计可能没有计入文件映射的专家页。请同时看 `mapped_expert_bytes` 和 `engine_peak_bytes`，两者有重叠。不能把进程占用数单独当作引擎所需的全部内存。

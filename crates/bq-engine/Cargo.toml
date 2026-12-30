@@ -1,0 +1,28 @@
+[package]
+name = "bq-engine"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bq-dflash.workspace = true
+bq-core.workspace = true
+bq-hub.workspace = true
+bq-models.workspace = true
+bq-tokenizer.workspace = true
+bq-sampling.workspace = true
+bq-scheduler.workspace = true
+bq-vision.workspace = true
+bq-formats.workspace = true
+bq-cache.workspace = true
+tokio.workspace = true
+sha2.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+bq-metal.workspace = true
+cxx = "1"
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true

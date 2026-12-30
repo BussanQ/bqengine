@@ -13,7 +13,7 @@ use pages::{Layout, Origin};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 const MAGIC: &[u8; 8] = b"BQPRE003";
 const OVERHEAD: usize = 40; // magic, namespace, count, token digest, payload checksum
@@ -56,6 +56,7 @@ impl Entry {
         self.data.len() + self.pages.tokens.len() * 4 + self.pages.len_bytes()
     }
 }
+#[derive(Clone)]
 struct Disk {
     dir: PathBuf,
     limit: usize,
@@ -69,13 +70,30 @@ struct Record {
     time: SystemTime,
 }
 
+struct Published {
+    entry: Entry,
+    saved: Saved,
+    elapsed: Duration,
+}
 pub struct PrefixCache {
+    // At most one immutable checkpoint can be in flight. The next
+    // lookup or save always observes its result, including any I/O error.
+    pending: Option<std::thread::JoinHandle<Result<Published>>>,
     limit: usize,
     used: usize,
     entries: VecDeque<Entry>,
     disk: Option<Disk>,
     namespace: u64,
     layout: Layout,
+}
+impl Drop for PrefixCache {
+    fn drop(&mut self) {
+        // Inference or the client stream may have failed before the
+        // explicit finish. Never leave a detached cache writer behind.
+        if let Some(worker) = self.pending.take() {
+            let _ = worker.join();
+        }
+    }
 }
 fn hash(x: impl Hash) -> u64 {
     let mut h = DefaultHasher::new();
@@ -338,6 +356,7 @@ impl PrefixCache {
             .map(|(root, n)| Disk::new(&root, n, namespace))
             .transpose()?;
         Ok(Self {
+            pending: None,
             limit: config.memory_bytes,
             used: 0,
             entries: VecDeque::new(),
@@ -393,6 +412,45 @@ impl PrefixCache {
         tail: impl FnOnce() -> Result<Vec<u8>>,
         page: impl FnMut(usize) -> Result<Vec<u8>>,
     ) -> Result<Option<Saved>> {
+        self.save_inner(tokens, len, base, tail, page, false)
+    }
+
+    /// Export the final checkpoint and start its SSD write. The caller
+    /// does not need the new pages for any more checkpoints this request.
+    /// RAM-only stores return their stats here. Call finish_write before
+    /// reporting success to obtain the SSD stats or an error.
+    pub fn save_final_paged(
+        &mut self,
+        tokens: &[u32],
+        len: usize,
+        mut base: PageSet,
+        tail: impl FnOnce() -> Result<Vec<u8>>,
+        page: impl FnMut(usize) -> Result<Vec<u8>>,
+    ) -> Result<Option<Saved>> {
+        self.save_inner(tokens, len, &mut base, tail, page, true)
+    }
+
+    pub fn finish_write(&mut self) -> Result<Option<(Saved, Duration)>> {
+        let Some(job) = self.pending.take() else {
+            return Ok(None);
+        };
+        let result = job
+            .join()
+            .map_err(|_| anyhow::anyhow!("prefix write worker panicked"))??;
+        self.remember(result.entry);
+        Ok(Some((result.saved, result.elapsed)))
+    }
+
+    fn save_inner(
+        &mut self,
+        tokens: &[u32],
+        len: usize,
+        base: &mut PageSet,
+        tail: impl FnOnce() -> Result<Vec<u8>>,
+        page: impl FnMut(usize) -> Result<Vec<u8>>,
+        defer: bool,
+    ) -> Result<Option<Saved>> {
+        self.finish_write()?;
         ensure!(
             !tokens.is_empty() && tokens.len() <= u32::MAX as usize && len > 0,
             "empty or oversized prefix"
@@ -412,6 +470,26 @@ impl PrefixCache {
             pages,
             data: Arc::new(data),
         };
+        if let Some(disk) = ssd.filter(|_| defer).cloned() {
+            // Both exports are complete. Workers own CPU bytes only, and
+            // reuse the same lock, origin checks, sync and atomic rename.
+            let base = std::mem::take(base);
+            self.pending = Some(std::thread::Builder::new().name("bq-ssd".into()).spawn(
+                move || {
+                    let start = Instant::now();
+                    let copied_prefix_bytes = disk.write(&mut entry, &base, shared_bytes)?;
+                    Ok(Published {
+                        entry,
+                        saved: Saved {
+                            shared_bytes,
+                            copied_prefix_bytes,
+                        },
+                        elapsed: start.elapsed(),
+                    })
+                },
+            )?);
+            return Ok(None);
+        }
         let copied_prefix_bytes = match ssd {
             Some(d) => d.write(&mut entry, base, shared_bytes)?,
             None => 0,
@@ -424,6 +502,7 @@ impl PrefixCache {
         }))
     }
     pub fn lookup(&mut self, prompt: &[u32], size: impl Fn(usize) -> usize) -> Result<CacheHit> {
+        self.finish_write()?;
         let mut hit = CacheHit::default();
         let ram = self
             .entries
@@ -771,6 +850,112 @@ mod tests {
         c.save(&[8, 9], 4, || Ok(vec![4; 4]))?;
         assert_eq!(c.disk.as_ref().unwrap().files()?.len(), 1);
         assert_eq!(read(&mut c)?.source, CacheSource::Miss);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn write_behind_owns_exported_bytes_and_joins_before_lookup_and_drop() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "bq-write-{}-{}",
+            std::process::id(),
+            hash(SystemTime::now())
+        ));
+        let open = || {
+            PrefixCache::paged(
+                7,
+                CacheConfig {
+                    memory_bytes: 1024,
+                    ssd: Some((root.clone(), 1024)),
+                    ..Default::default()
+                },
+                2,
+                8,
+            )
+        };
+        let tokens = [8, 7, 6, 5];
+        let size = |n| n * 4 + 4;
+        let mut c = open()?;
+        let mut payload = [2u8; 4];
+        // The callback borrows a local, just as the real exporter borrows
+        // Metal buffers. Only immutable CPU bytes may reach the writer.
+        let result = c.save_final_paged(
+            &tokens[..2],
+            size(2),
+            PageSet::default(),
+            || Ok(payload.to_vec()),
+            |_| Ok(vec![9; 8]),
+        )?;
+        assert!(result.is_none() && c.pending.is_some() && c.entries.is_empty());
+        payload.fill(3);
+        let base = c.lookup(&tokens, size)?;
+        assert_eq!(base.source, CacheSource::Memory);
+        assert_eq!(base.data.as_slice(), &[2; 4]);
+        assert!(c.finish_write()?.is_none());
+        c.save_final_paged(
+            &tokens,
+            size(4),
+            base.pages,
+            || Ok(payload.to_vec()),
+            |i| {
+                assert_eq!(i, 1);
+                Ok(vec![1; 8])
+            },
+        )?;
+        let (saved, _) = c.finish_write()?.expect("new disk checkpoint");
+        assert_eq!((saved.shared_bytes, saved.copied_prefix_bytes), (8, 8));
+        c.save_final_paged(
+            &[9, 8],
+            size(2),
+            PageSet::default(),
+            || Ok(vec![7; 4]),
+            |_| Ok(vec![5; 8]),
+        )?;
+        drop(c);
+        let mut restarted = open()?;
+        let restored = restarted.lookup(&tokens, size)?;
+        assert_eq!(restored.source, CacheSource::Ssd);
+        assert_eq!(restored.data.as_slice(), &[3; 4]);
+        assert_eq!(
+            restored.pages.slices().collect::<Vec<_>>(),
+            vec![&[9; 8][..], &[1; 8][..]]
+        );
+        assert_eq!(restarted.lookup(&[9, 8], size)?.data.as_slice(), &[7; 4]);
+        drop(restarted);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+    #[test]
+    fn failed_write_behind_is_reported_without_publishing_an_entry() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "bq-io-error-{}-{}",
+            std::process::id(),
+            hash(SystemTime::now())
+        ));
+        let mut c = PrefixCache::paged(
+            8,
+            CacheConfig {
+                memory_bytes: 1024,
+                ssd: Some((root.clone(), 1024)),
+                ..Default::default()
+            },
+            2,
+            8,
+        )?;
+        let lock = c.disk.as_ref().unwrap().dir.join(".lock");
+        fs::remove_file(&lock)?;
+        fs::create_dir(&lock)?;
+        c.save_final_paged(
+            &[4, 5],
+            12,
+            PageSet::default(),
+            || Ok(vec![0; 4]),
+            |_| Ok(vec![0; 8]),
+        )?;
+        assert!(c.finish_write().is_err());
+        assert!(c.pending.is_none() && c.entries.is_empty());
+        fs::remove_dir(&lock)?;
+        assert_eq!(c.lookup(&[4, 5], |_| 12)?.source, CacheSource::Miss);
         fs::remove_dir_all(root)?;
         Ok(())
     }

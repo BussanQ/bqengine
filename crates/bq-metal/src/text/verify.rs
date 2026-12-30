@@ -6,50 +6,51 @@ use super::{
 };
 use anyhow::{ensure, Result};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VerifyRows {
-    Auto,
-    All,
-}
-#[derive(Default, Clone, Copy, Debug)]
-pub struct Verification {
-    pub cycles: usize,
-    pub proposed: usize,
-    pub accepted: usize,
-    pub copied: usize,
-    pub wide_copies: usize,
-    pub delta_replays: usize,
-    /// Batches containing siblings, and commits that skipped a physical row.
-    pub trees: usize,
-    pub redirects: usize,
-}
-
-// Match the suffix including the known anchor. Never copy beyond previously
-// committed history, and don't scan an unbounded prompt on each decode step.
-fn history(tokens: &[u32], anchor: u32, max: usize) -> Option<&[u32]> {
-    // Require more evidence before spending a wider target pass. Fall back
-    // to a short exact match when the long continuation isn't available.
-    let taps = if max == HISTORY_ROWS - 1 { 12 } else { 5 };
-    let end = tokens.len();
-    if end < taps + 1 + max {
-        return None;
-    }
-    let suffix = &tokens[end - taps..];
-    let mut matches = tokens[end.saturating_sub(8192)..]
-        .windows(taps + 1 + max)
-        .rev()
-        .filter(|s| s[taps] == anchor && s[..taps] == *suffix)
-        .map(|s| &s[taps + 1..]);
-    let candidate = matches.next()?;
-    // Repeated labels, numbered items and code templates often disagree on
-    // the next few tokens. A wide copy needs two agreeing continuations.
-    if max == HISTORY_ROWS - 1 && candidate != matches.next()? {
-        return None;
-    }
-    Some(candidate)
-}
+use bq_dflash::{history, Verification, VerifyRows};
 
 impl Session<'_> {
+    /// A 15-row history match spans two eight-row register tiles. Verify
+    /// the boundary token before starting the second tile. Rejection or
+    /// EOS in either tile leaves only the confirmed path on the tape.
+    fn verify_copy(&mut self, ids: &[u32], stop: &impl Fn(u32) -> bool) -> Result<Vec<Prediction>> {
+        let mut confirmed = Vec::with_capacity(ids.len());
+        for part in ids.chunks(super::state::SLOTS) {
+            let pos = self.tokens.len();
+            let truth = self.forward(
+                part,
+                part.len(),
+                &Paths::default(),
+                super::Phase::Decode,
+                true,
+            )?;
+            self.stats.cycles += 1;
+            self.stats.proposed += part.len() - 1;
+            let mut done = false;
+            let mut count = 0;
+            for (i, prediction) in truth.into_iter().enumerate() {
+                count = i + 1;
+                confirmed.push(prediction);
+                let Some(next) = ids.get(confirmed.len()) else {
+                    break;
+                };
+                if i + 1 == part.len() {
+                    self.stats.proposed += 1;
+                }
+                if stop(prediction.id) || prediction.id != *next {
+                    done = true;
+                    break;
+                }
+                self.stats.accepted += 1;
+            }
+            let path: [usize; super::state::SLOTS] = std::array::from_fn(|i| i);
+            self.state.commit(pos, &path[..count]);
+            self.tokens.extend_from_slice(&part[..count]);
+            if done {
+                break;
+            }
+        }
+        Ok(confirmed)
+    }
     pub fn verification(&self) -> Verification {
         self.stats
     }
@@ -70,6 +71,7 @@ impl Session<'_> {
         let Some(draft) = self.draft.as_ref().filter(|_| remaining > 1) else {
             let truth =
                 self.forward(&[anchor], 1, &Paths::default(), super::Phase::Decode, true)?;
+            self.stats.target_only_steps += 1;
             self.tokens.push(anchor);
             return Ok(truth);
         };
@@ -80,7 +82,13 @@ impl Session<'_> {
             } else {
                 None
             };
-            long.or_else(|| history(&self.tokens, anchor, width - 1))
+            if self.gpu.qwen_tiles() {
+                // For ordinary matches the packed selector merges lookup
+                // edges and neural proposals. Keep the long-copy shortcut.
+                long
+            } else {
+                long.or_else(|| history(&self.tokens, anchor, width - 1))
+            }
         } else {
             None
         };
@@ -91,11 +99,32 @@ impl Session<'_> {
             let b = &self.work;
             self.emb.noise(anchor, width, b)?;
             self.gpu.execute(width, |p| {
-                draft.propose(p, b, &self.state, &self.output, pos as u32, anchor)
+                draft.propose(p, b, &self.state, &self.output, &self.tokens, anchor);
+                if p.uses_qwen_tiles() && self.sampling.temperature.is_normal() {
+                    let [low, high, temp] = self.sampling.noise_params();
+                    p.dispatch(
+                        "ink_tree_noise",
+                        16,
+                        width - 1,
+                        &[&b.top, &b.scratch],
+                        &[low, high, temp, pos as u32 + 1],
+                    );
+                }
             })?;
-            proposals(b, width - 1, anchor, mode, &stop)?
+            if self.gpu.qwen_tiles() {
+                self.tokens.push(anchor);
+                let result = proposals(b, width - 1, anchor, mode, &stop, Some(&self.tokens));
+                self.tokens.pop();
+                result?
+            } else {
+                proposals(b, width - 1, anchor, mode, &stop, None)?
+            }
         };
         let wide = tree.ids.len() > self.state.slots;
+        if wide && self.gpu.qwen_tiles() {
+            self.stats.wide_copies += 1;
+            return self.verify_copy(&tree.ids, &stop);
+        }
         // Wide copies are chains, so they never use the eight-node packed tree.
         let paths = if wide {
             Paths::default()
@@ -129,44 +158,5 @@ impl Session<'_> {
         self.state.commit(pos, &confirmed);
         self.tokens.extend(confirmed.iter().map(|&i| tree.ids[i]));
         Ok(confirmed.into_iter().map(|i| truth[i]).collect())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn commits_only_the_contiguous_confirmed_path() {
-        let truth = [2, 3, 4, 5].map(|id| Prediction { id, logit: 0. });
-        let path = |ids: &[u32], eos: u32| Tree::chain(1, ids).confirmed(&truth, |id| id == eos);
-        assert_eq!(path(&[2, 3, 4], 0), [0, 1, 2, 3]);
-        assert_eq!(path(&[2, 7, 4], 0), [0, 1]);
-        assert_eq!(path(&[1, 3, 4], 0), [0]);
-        assert_eq!(path(&[2, 3, 4], 3), [0, 1]);
-    }
-    #[test]
-    fn wide_copies_require_two_agreeing_continuations() {
-        let chunk: Vec<_> = (1..=27).collect();
-        let mut tokens = chunk.clone();
-        tokens.extend(&chunk[..12]);
-        assert_eq!(history(&tokens, 13, HISTORY_ROWS - 1), None);
-        tokens.extend(&chunk[12..]);
-        tokens.extend(&chunk[..12]);
-        assert_eq!(history(&tokens, 13, HISTORY_ROWS - 1), Some(&chunk[13..]));
-        assert_eq!(history(&tokens, 42, HISTORY_ROWS - 1), None);
-        tokens[26] = 99;
-        assert_eq!(history(&tokens, 13, HISTORY_ROWS - 1), None);
-        assert_eq!(history(&tokens, 13, 7), Some(&chunk[13..20]));
-        tokens[26] = 27;
-        tokens[0] = 99;
-        assert_eq!(history(&tokens, 13, HISTORY_ROWS - 1), None);
-    }
-
-    #[test]
-    fn copying_needs_anchor_and_fully_known_continuation() {
-        let ids = [1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4, 5];
-        assert_eq!(history(&ids, 6, 3), Some(&[7, 8, 9][..]));
-        assert_eq!(history(&ids, 5, 2), None);
-        assert_eq!(history(&ids[..5], 6, 7), None);
     }
 }

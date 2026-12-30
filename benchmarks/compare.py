@@ -13,6 +13,7 @@ import http.client
 import json
 import math
 from pathlib import Path
+import random
 import re
 import shutil
 import socket
@@ -23,11 +24,27 @@ import time
 import uuid
 
 
+FIELD_TASK = '\nDescribe how to plan a week-long field study in a forest, including equipment and safety.\nFirst,'
+
+
+def field_notes(start, size):
+    """Distinct synthetic field records for the same ending as the repeated English prompt."""
+    sites = ('ridge', 'valley', 'riverbank', 'trail', 'clearing', 'slope', 'marsh', 'grove')
+    trees = ('pine', 'oak', 'spruce', 'birch', 'cedar', 'fir', 'maple', 'ash')
+    lines = []
+    for i in range(start, start + size):
+        rng = random.Random(i)
+        lines.append(f'Plot {i}: {rng.choice(sites)}, {rng.randint(1, 99)} {rng.choice(trees)} trees, '
+                     f'canopy {rng.randint(12, 98)}%, soil moisture {rng.randint(10, 85)}%, '
+                     f'elevation {rng.randint(50, 2800)} m.\n')
+    return ''.join(lines)
+
+
 CASES = {
     'code': ('def offset_{0}(x: int) -> int:\n    return x + {0}\n\n',
              '\n\ndef longest_increasing_subsequence(values: list[int]) -> list[int]:\n    """Return an actual longest increasing subsequence in O(n log n) time."""\n    '),
-    'en': ('Item {0}: the field team examined trees, water and soil near the observatory.\n',
-           '\nDescribe how to plan a week-long field study in a forest, including equipment and safety.\nFirst,'),
+    'en': ('Item {0}: the field team examined trees, water and soil near the observatory.\n', FIELD_TASK),
+    'en-notes': (None, FIELD_TASK),
     'zh': ('第{0}次观测：记录水温、气温和附近植被的变化。\n',
            '\n请写一篇详细的野外考察报告，包括行程、测量方法、结果与建议。\n考察报告\n一、'),
     'math': ('Example {0}: check that a sum of consecutive odd numbers is a square.\n',
@@ -66,9 +83,19 @@ def inputs(a):
         raw = sp.check_output([a.bin, 'tokenize', '--model', a.model, '--prompt', text])
         return json.loads(raw.split(b'\n', 1)[0])
     block, tail = CASES[a.case]
-    body = ids(''.join(block.format(i) for i in range(128)))
     end = ids(tail)
     require(a.tokens >= len(end), 'input too short for the selected case')
+    if a.case == 'en-notes':
+        # Bound the size of each tokenizer argument without cycling back
+        # to earlier records. Keep the end IDs at exactly the same offset.
+        body, start, size = [], 1, 256
+        while len(body) < a.tokens - len(end):
+            chunk = ids(field_notes(start, size))
+            require(chunk, 'empty field note tokenization')
+            body.extend(chunk)
+            start += size
+        return body[:a.tokens-len(end)] + end
+    body = ids(''.join(block.format(i) for i in range(128)))
     return (body * math.ceil(a.tokens / len(body)))[:a.tokens-len(end)] + end
 
 
@@ -261,18 +288,23 @@ def splash_settings(a, info):
                 reused_disk_tokens=info['cache']['reused_disk_tokens'], thermal=info['thermal_state'])
 
 
-def check_inkling_layout(settings):
-    """Older builds predate the layout fields. New ones report the actual dispatch path."""
-    if 'inkling_kernels' not in settings and 'draft_projection' not in settings:
-        return
-    layout = settings.get('inkling_kernels')
-    require(settings.get('family') == 'Inkling-2-Mini' and layout in ('standard', 'tiled'),
-            'unexpected Inkling kernels')
+def check_kernel_layout(settings):
+    """Accept reports predating dispatch fields, validate a complete set otherwise."""
+    names = {'Inkling-2-Mini': 'inkling_kernels', 'Qwen4-35B-A3B': 'qwen_kernels'}
+    fields = set(names.values()).intersection(settings)
+    if not fields and 'draft_projection' not in settings:
+        return None
+    family = settings.get('family')
+    field = names.get(family)
+    require(fields == {field}, f'unexpected kernel fields for family {family}')
+    layout = settings[field]
+    require(layout in ('standard', 'tiled'), f'unexpected {family} kernels')
     if layout == 'tiled':
         require(settings['activations'] == settings['kv'] == 'bf16'
-                and int(settings.get('mapped_expert_bytes', -1)) == 0, 'invalid tiled Inkling settings')
+                and int(settings.get('mapped_expert_bytes', -1)) == 0, f'invalid tiled {family} settings')
     projection = 'off' if settings['draft'] == 'off' else 'af4g64' if layout == 'tiled' else 'bf16'
-    require(settings.get('draft_projection') == projection, 'wrong Inkling draft projection')
+    require(settings.get('draft_projection') == projection, f'wrong {family} draft projection')
+    return family, layout
 
 
 def bq_settings(a, ready, *, target_only=False):
@@ -283,10 +315,26 @@ def bq_settings(a, ready, *, target_only=False):
     require(settings['kv'] == 'bf16' and settings['state'] == 'fp32', 'wrong BQEngine KV / state')
     if 'family' in settings or inkling(a):
         require(settings.get('family') == a.family, 'wrong BQEngine model family')
-    check_inkling_layout(settings)
+    check_kernel_layout(settings)
     require(int(settings['max_context']) == a.context and int(settings['ple_bytes']) == (0 if inkling(a) else 32 << 20) and
             int(settings['metal_limit_bytes']) == a.memory << 20, 'wrong BQEngine context or budget')
     return settings
+
+
+def process_peak(proc, pid):
+    # Darwin <sys/resource.h>: rusage_info_v4, 296 bytes; ri_phys_footprint
+    # at offset 72 and ri_lifetime_max_phys_footprint at offset 240.
+    info = (ctypes.c_uint64 * 37)()
+    invalid = []
+    # Re-read a contradictory snapshot once, after the timed request.
+    # Never estimate a lifetime peak from the current footprint.
+    for _ in range(2):
+        require(proc.proc_pid_rusage(pid, 4, ctypes.byref(info)) == 0, 'cannot read process footprint')
+        current, peak = info[9], info[30]
+        if 0 < current <= peak:
+            return peak
+        invalid.append((current, peak))
+    raise RuntimeError(f'invalid Darwin footprint counters for pid {pid}: {invalid}')
 
 
 def process_peaks(root):
@@ -297,12 +345,7 @@ def process_peaks(root):
     peaks = []
     while pending:
         pid = pending.pop()
-        # Darwin <sys/resource.h>: rusage_info_v4, 296 bytes; ri_phys_footprint
-        # at offset 72 and ri_lifetime_max_phys_footprint at offset 240.
-        info = (ctypes.c_uint64 * 37)()
-        require(proc.proc_pid_rusage(pid, 4, ctypes.byref(info)) == 0, 'cannot read process footprint')
-        require(0 < info[9] <= info[30], 'invalid Darwin footprint counters')
-        peaks.append(info[30])
+        peaks.append(process_peak(proc, pid))
         children = (ctypes.c_int * 32)()
         require(proc.proc_listchildpids(pid, children, ctypes.sizeof(children)) >= 0 and not children[-1],
                 'cannot enumerate engine children')
@@ -325,6 +368,8 @@ def engine(a, name, cache, *, target_only=False, keep_ids=False):
             args += ['--prefix-mib', str(a.cache_mib)]
         if a.cache == 'ssd':
             args += ['--ssd-dir', cache, '--ssd-mib', str(a.cache_mib)]
+        if getattr(a, 'cache_prefix_tokens', None) is not None:
+            args += ['--cache-step', str(a.cache_prefix_tokens)]
     else:
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
@@ -375,18 +420,31 @@ def engine(a, name, cache, *, target_only=False, keep_ids=False):
         require(p.returncode == 0, f'{name} exited {p.returncode}')
 
 
+def cache_seed(ids, prefix, cache):
+    if prefix is None:
+        return ids
+    require(cache in ('hot', 'ssd') and type(prefix) is int and 32 <= prefix < len(ids),
+            'cache prefix needs a hot or SSD run with 32 or more shared tokens and a suffix')
+    # Splash saves a replay point before the final prompt token. Put a
+    # different token there so both engines can reuse exactly the same IDs.
+    other = next((v for v in ids if v != ids[prefix]), int(ids[prefix] == 0))
+    return ids[:prefix] + [other]
+
+
 def run_one(a, name, ids):
     salt = uuid.uuid4().hex
+    prefix = getattr(a, 'cache_prefix_tokens', None)
+    seed_ids = cache_seed(ids, prefix, a.cache)
     with tempfile.TemporaryDirectory(prefix='bq-pair-') as cache:
         if a.cache == 'ssd':
             with engine(a, name, cache) as (request, _):
-                saved = request(ids, salt)
+                saved = request(seed_ids, salt)
                 require(not saved['cached'], 'unexpected cache hit when seeding SSD')
         with engine(a, name, cache) as (request, runtime):
             # Prime runtime pipelines with a distinct, short raw prompt.
             request(short_prompt(a), salt+'-prime')
             if a.cache == 'hot':
-                seed = request(ids, salt)
+                seed = request(seed_ids, salt)
                 require(not seed['cached'], 'unexpected cache hit when seeding RAM')
             row = request(ids, salt)
     row['runtime'] = runtime
@@ -403,6 +461,8 @@ def run_one(a, name, ids):
     else:
         sources = ('memory',) if a.cache == 'hot' else ('disk', 'ssd')
         require(0 < row['cached'] <= len(ids) and row['source'] in sources, f'wrong cache state: {row}')
+        if prefix is not None:
+            require(row['cached'] == prefix, f'{name}: expected {prefix} cached tokens, got {row["cached"]}')
         if a.cache == 'ssd' and name == 'splash':
             require(runtime['reused_disk_tokens'] >= row['cached'] and runtime['disk_read_bytes'] > 0,
                     'Splash /status did not confirm SSD reuse')
@@ -450,6 +510,8 @@ def main():
     cli.add_argument('--context', type=int, default=8192)
     cli.add_argument('--memory', type=int, default=27648, help='Metal budget per engine (MiB)')
     cli.add_argument('--cache-mib', type=int, default=1024)
+    cli.add_argument('--cache-prefix-tokens', type=int, default=argparse.SUPPRESS,
+                     help='seed a different prompt sharing this many IDs and require that exact cache hit')
     cli.add_argument('--activations', choices=['bf16', 'fp32'], default='bf16',
                      help='BQEngine projection inputs; Splash uses bf16')
     cli.add_argument('--temperature', type=float, default=0.)
@@ -471,6 +533,8 @@ def main():
         a.bin = Path(shutil.copy2(a.bin, Path(tmp)/'bqengine'))
         ids = inputs(a)
         config = {k: v for k, v in vars(a).items() if not isinstance(v, Path)}
+        if 'cache_prefix_tokens' in config:
+            config['cache_seed_ids'] = cache_seed(ids, a.cache_prefix_tokens, a.cache)
         config.update(version=version, machine=machine(), started_utc=datetime.now(timezone.utc).isoformat(),
                       target=a.model.name, draft_bytes=(a.draft/'model.safetensors').stat().st_size,
                       files=manifest(files, not a.smoke),

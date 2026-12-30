@@ -6,6 +6,7 @@ publish.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 anyhow.workspace = true
+bq-dflash.workspace = true
 bq-tensor.workspace = true
 bq-formats.workspace = true
 bq-ops.workspace = true

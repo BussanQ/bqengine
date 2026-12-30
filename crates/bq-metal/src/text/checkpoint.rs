@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 // across all ten layers so a new checkpoint can reuse a single file prefix.
 const PAGE: usize = 1024;
 use super::gpu::Region;
-use super::state::{DELTA, KV};
+use super::state::{prompt_tail, BLOCK, DELTA, KV, MATRIX, SHORT_PROMPT};
 use super::{Prediction, Session, State, VOCAB};
 use crate::Buffer;
 use objc2_metal::MTLBuffer;
@@ -18,6 +18,8 @@ use objc2_metal::MTLBuffer;
 pub struct CacheReport {
     pub source: CacheSource,
     pub reused: usize,
+    /// Prefix rows recomputed when extending an incomplete prompt tile.
+    pub replayed: usize,
     pub stored: usize,
     pub invalid: usize,
     pub shared_kv_bytes: usize,
@@ -26,8 +28,13 @@ pub struct CacheReport {
     pub lookup: Duration,
     /// KV allocation and import of validated state into shared buffers.
     pub restore: Duration,
-    /// Sum across any intermediate and final snapshots for this request.
+    /// Synchronous export and storage time before the first prediction.
+    /// Background disk time and final waiting are reported separately.
     pub store: Duration,
+    /// Final checkpoint I/O on the cache worker. Can overlap decode.
+    pub write_behind: Duration,
+    /// Wall time waiting for the worker after generation.
+    pub write_wait: Duration,
 }
 
 pub(super) fn tail<'a>(
@@ -57,17 +64,48 @@ pub(super) fn tail<'a>(
 impl State {
     fn regions(&self, pos: usize, kv_from: usize) -> Vec<Region<'_>> {
         let mut regions = Vec::with_capacity(96);
+        let extra = if self.tiled.is_some() && pos > SHORT_PROMPT {
+            pos % BLOCK
+        } else {
+            0
+        };
         for buffer in &self.delta {
             regions.push(Region {
                 buffer,
-                offset: (pos + self.delta_offset) % self.slots * DELTA * 4,
-                len: DELTA * 4,
+                // Snapshots are taken after prefill. Pending decode rows
+                // have been folded into the one committed matrix.
+                offset: if self.tiled.is_some() {
+                    0
+                } else {
+                    (pos + self.delta_offset) % self.slots * DELTA * 4
+                },
+                // An unfinished block is replayed only on extension. At
+                // position zero its preceding state is implicitly zero.
+                len: if self.tiled.is_some() {
+                    MATRIX * 4 * if extra > 0 && pos > extra { 2 } else { 1 }
+                } else {
+                    DELTA * 4
+                },
             });
         }
         for buffer in &self.conv {
-            tail(&mut regions, buffer, pos, 3, super::CONV_RING, 8192 * 4);
+            tail(
+                &mut regions,
+                buffer,
+                pos,
+                3 + extra,
+                super::CONV_RING,
+                8192 * 4,
+            );
         }
-        tail(&mut regions, &self.ple, pos, 9, super::CONV_RING, 8192 * 4);
+        tail(
+            &mut regions,
+            &self.ple,
+            pos,
+            9 + extra,
+            super::CONV_RING,
+            8192 * 4,
+        );
         for buffer in &self.draft {
             tail(
                 &mut regions,
@@ -177,6 +215,20 @@ impl State {
             region.import(&data[offset..offset + region.len]);
             offset += region.len;
         }
+        // Extending an incomplete solve can change its final sparse
+        // attention group. Returning to the shorter resident prompt must
+        // restore those keys as well. Sealed 1024-row pages never change.
+        if resident && self.tiled.is_some() && prompt_tail(pos) > 0 {
+            const { assert!(PAGE.is_multiple_of(BLOCK)) };
+            let count = prompt_tail(pos);
+            let stride = pos % PAGE * KV * self.kv_bytes;
+            for (region, layer) in self
+                .kv_regions(pos - count, count)
+                .zip(data[offset..].chunks_exact(stride))
+            {
+                region.import(&layer[stride - region.len..]);
+            }
+        }
         Ok(Prediction { id, logit })
     }
 }
@@ -208,6 +260,14 @@ fn checkpoint_key(
     key.finish()
 }
 
+impl CacheReport {
+    fn saved(&mut self, saved: bq_cache::Saved) {
+        self.stored += 1;
+        self.shared_kv_bytes += saved.shared_bytes;
+        self.ssd_prefix_bytes += saved.copied_prefix_bytes;
+    }
+}
+
 impl Session<'_> {
     pub fn configure_cache(&mut self, config: CacheConfig, spacing: usize) -> Result<()> {
         ensure!(
@@ -221,6 +281,18 @@ impl Session<'_> {
             self.gpu.activations,
             self.sampling,
         );
+        // A tiled session uses different reduction and rounding boundaries.
+        // Include them even for target-only greedy prompts.
+        let key = if self.uses_packed_tiles() {
+            let mut tiled = DefaultHasher::new();
+            ("qwen4-tiles-v3", key).hash(&mut tiled);
+            tiled.finish()
+        } else {
+            key
+        };
+        if let Some(cache) = &mut self.cache {
+            cache.finish_write()?;
+        }
         self.cache = Some(PrefixCache::paged(
             key,
             config,
@@ -233,6 +305,34 @@ impl Session<'_> {
     /// Start an independent request, reusing the longest *exact* prefix.
     /// Incremental calls to `prefill` or `advance` never write the SSD.
     pub fn begin(&mut self, prompt: &[u32]) -> Result<(Prediction, CacheReport)> {
+        self.begin_request(prompt, false)
+    }
+
+    /// Start a request with the last SSD checkpoint written during decode.
+    /// Call finish_cache_write before declaring the request complete.
+    pub fn begin_streaming(&mut self, prompt: &[u32]) -> Result<(Prediction, CacheReport)> {
+        self.begin_request(prompt, true)
+    }
+
+    /// Join the last writer and propagate errors before publishing final
+    /// statistics. A later begin also waits if the caller exited early.
+    pub fn finish_cache_write(&mut self, report: &mut CacheReport) -> Result<()> {
+        if let Some(cache) = &mut self.cache {
+            let start = Instant::now();
+            if let Some((saved, io)) = cache.finish_write()? {
+                report.write_wait += start.elapsed();
+                report.write_behind += io;
+                report.saved(saved);
+            }
+        }
+        Ok(())
+    }
+
+    fn begin_request(
+        &mut self,
+        prompt: &[u32],
+        streaming: bool,
+    ) -> Result<(Prediction, CacheReport)> {
         ensure!(
             !prompt.is_empty()
                 && prompt.len() <= self.capacity
@@ -263,6 +363,10 @@ impl Session<'_> {
             let live = if resident { hit.tokens } else { 0 };
             self.state.reserve(&self.gpu, prompt.len(), live)?;
             let next = self.state.restore(&hit, resident)?;
+            if let Some(tiled) = &mut self.state.tiled {
+                tiled.prompt = true;
+                tiled.tail = prompt_tail(hit.tokens);
+            }
             report.restore = start_restore.elapsed();
             self.tokens.extend_from_slice(&prompt[..hit.tokens]);
             if hit.tokens == prompt.len() {
@@ -279,23 +383,20 @@ impl Session<'_> {
                 .map_or(prompt.len(), |block| {
                     ((block + 1) * self.cache_step).min(prompt.len())
                 });
+            report.replayed += self.state.tiled.map_or(0, |state| state.tail);
             let next = self.prefill(&prompt[start..end])?;
             let start_store = Instant::now();
-            if let Some(saved) = self
-                .cache
-                .as_mut()
-                .context("missing prefix cache")?
-                .save_paged(
-                    &prompt[..end],
-                    self.state.snapshot_bytes(end),
-                    &mut pages,
-                    || self.state.snapshot(end, next),
-                    |i| self.state.page(i),
-                )?
-            {
-                report.stored += 1;
-                report.shared_kv_bytes += saved.shared_bytes;
-                report.ssd_prefix_bytes += saved.copied_prefix_bytes;
+            let cache = self.cache.as_mut().context("missing prefix cache")?;
+            let bytes = self.state.snapshot_bytes(end);
+            let tail = || self.state.snapshot(end, next);
+            let page = |i| self.state.page(i);
+            let saved = if streaming && end == prompt.len() {
+                cache.save_final_paged(prompt, bytes, std::mem::take(&mut pages), tail, page)?
+            } else {
+                cache.save_paged(&prompt[..end], bytes, &mut pages, tail, page)?
+            };
+            if let Some(saved) = saved {
+                report.saved(saved);
             }
             report.store += start_store.elapsed();
             if end == prompt.len() {
@@ -374,6 +475,52 @@ mod tests {
         )
             .hash(&mut old_sampled);
         assert_ne!(key(weights, 2, fp, sampled), old_sampled.finish());
+    }
+
+    #[test]
+    fn resident_hit_repairs_only_the_replayed_kv_tail() -> Result<()> {
+        let gpu = Gpu::new(KvFormat::Bf16)?;
+        let mut state = State::new(&gpu, 96, false, KvFormat::Bf16)?;
+        state.tiled = Some(Default::default());
+        state.delta = vec![gpu.floats(2 * MATRIX)?];
+        state.conv.truncate(1);
+        state.kv.truncate(2);
+        let n = SHORT_PROMPT + 7;
+        let stride = KV * state.kv_bytes / 4;
+        for (layer, kv) in state.kv.iter().enumerate() {
+            put(kv, 0, &vec![layer as f32 + 1.; n * stride]);
+        }
+        put(&state.delta[0], MATRIX, &[42.]);
+        let data = state.snapshot(
+            n,
+            Prediction {
+                id: 73,
+                logit: 1.25,
+            },
+        )?;
+        assert_eq!(data.len(), state.snapshot_bytes(n));
+        let hit = CacheHit {
+            tokens: n,
+            source: CacheSource::Memory,
+            data: data.into(),
+            ..Default::default()
+        };
+        for kv in &state.kv {
+            put(kv, 0, &vec![5.; n * stride]);
+        }
+        put(&state.delta[0], MATRIX, &[17.]);
+        assert_eq!(state.restore(&hit, true)?.id, 73);
+        let mut value = [0.];
+        get(&state.delta[0], MATRIX, &mut value);
+        assert_eq!(value, [42.]);
+        for (layer, kv) in state.kv.iter().enumerate() {
+            let mut rows = vec![0.; n * stride];
+            get(kv, 0, &mut rows);
+            let (frozen, replayed) = rows.split_at(SHORT_PROMPT * stride);
+            assert!(frozen.iter().all(|&v| v == 5.));
+            assert!(replayed.iter().all(|&v| v == layer as f32 + 1.));
+        }
+        Ok(())
     }
 
     #[test]

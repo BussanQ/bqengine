@@ -4,8 +4,7 @@
 //! a single lane on the host with fixed priors and a maximum of eight rows.
 //! See kernels/inkling/splash/{README.md,LICENSE,THIRD_PARTY_NOTICES}.
 
-use super::super::{tree::Tree, VerifyRows};
-use super::VOCAB;
+use super::{tree::Tree, VerifyRows};
 use anyhow::{ensure, Result};
 
 // VerifyBudget::kPrior and the one-lane shape in CostLine::seed. Linear
@@ -144,7 +143,7 @@ fn preorder(src: &Tree, dst: &mut Tree, row: usize) {
     }
 }
 
-pub(super) fn select(
+pub fn select<const VOCAB: usize>(
     top: &[f32],
     scores: &[f32],
     history: &[u32],
@@ -157,7 +156,7 @@ pub(super) fn select(
             && top.len() == 32 * depth
             && scores.len() == 256 * depth
             && !history.is_empty(),
-        "invalid Inkling draft shape"
+        "invalid DFlash2 draft shape"
     );
     ensure!(
         top.as_chunks::<2>()
@@ -165,7 +164,7 @@ pub(super) fn select(
             .iter()
             .all(|x| x[0].to_bits() < VOCAB as u32 && x[1].is_finite())
             && scores.iter().all(|v| v.is_finite()),
-        "invalid Inkling draft scores"
+        "invalid DFlash2 draft scores"
     );
     let anchor = history[history.len() - 1];
     let (copy, matched) = lookup(history);
@@ -260,7 +259,7 @@ mod tests {
         logits[256 + 3 * 16 + 9] = 10.;
         logits[256 + 16 + 4] = 10.;
         let history = [8, 9, 10, 103, 125, 8, 9, 10];
-        let tree = select(&top, &logits, &history, VerifyRows::All, |_| false)?;
+        let tree = select::<200_058>(&top, &logits, &history, VerifyRows::All, |_| false)?;
         assert_eq!(tree.ids.len(), 8);
         assert_eq!(tree.ids[0], 10);
         for (parent, child) in [(10, 103), (10, 101), (103, 125), (101, 120)] {
@@ -272,12 +271,12 @@ mod tests {
         for (i, &parent) in tree.parents.iter().enumerate().skip(1) {
             assert!(parent < i);
         }
-        let stopped = select(&top, &logits, &history, VerifyRows::All, |id| id == 103)?;
+        let stopped = select::<200_058>(&top, &logits, &history, VerifyRows::All, |id| id == 103)?;
         assert!(!stopped.ids.contains(&103));
-        let sparse = select(&top, &[0.; 256 * 7], &[4], VerifyRows::Auto, |_| false)?;
+        let sparse = select::<200_058>(&top, &[0.; 256 * 7], &[4], VerifyRows::Auto, |_| false)?;
         assert!(sparse.ids.len() < 8);
         logits[0] = f32::NAN;
-        assert!(select(&top, &logits, &history, VerifyRows::All, |_| false).is_err());
+        assert!(select::<200_058>(&top, &logits, &history, VerifyRows::All, |_| false).is_err());
         Ok(())
     }
 }

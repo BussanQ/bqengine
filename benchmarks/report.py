@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from statistics import median
 
-from compare import check_inkling_layout, digest, gguf_shards, require, summarize
+from compare import cache_seed, check_kernel_layout, digest, gguf_shards, require, summarize
 from quality import CASES, answer_prefix, answer_text, grade, scores
 
 
@@ -40,6 +40,17 @@ def read_quality(path):
     require(cases and [(r['group'], r['prompt'], r['expected']) for r in items] == cases,
             f'{path}: incomplete or changed answer set')
     names = ('bq', 'splash', 'target') if c.get('check_target') else ('bq', 'splash')
+    if 'runtime' in data:
+        runtime = data['runtime']
+        require(set(runtime) == set(names), f'{path}: incomplete answer runtime settings')
+        for name in set(names) - {'splash'}:
+            settings = runtime[name]
+            require(settings['draft'] == ('off' if name == 'target' else 'dflash2-bf16')
+                    and settings['activations'] == c['activations']['bq']
+                    and settings['kv'] == c['kv'] and settings['state'] == c['state']
+                    and settings.get('family', 'Qwen4-35B-A3B') == c.get('family', 'Qwen4-35B-A3B')
+                    and check_kernel_layout(settings) == check_kernel_layout(runtime['bq']),
+                    f'{path}: wrong {name} answer runtime settings')
     prefix = answer_prefix(c.get('family'))
     require(c.get('answer_prefix', []) == prefix, f'{path}: wrong answer prefix')
     for i, item in enumerate(items, 1):
@@ -73,7 +84,14 @@ def verification_summary(measured, name):
     cycles, accepted, proposed = zip(*(draft_counts(pair[name], name) for pair in measured))
     cost = median((pair[name]['total_ms'] - pair[name]['ttft_ms']) / count
                   for pair, count in zip(measured, cycles))
-    return dict(cycles=median(cycles), accepted=median(accepted), proposed=median(proposed), cycle_ms=cost)
+    result = dict(cycles=median(cycles), accepted=median(accepted), proposed=median(proposed), cycle_ms=cost)
+    if name == 'bq' and any('target_passes' in pair[name]['engine'] for pair in measured):
+        calls = [int(pair[name]['engine'].get('target_passes', -1)) for pair in measured]
+        require(all(0 <= n - c <= 1 for n, c in zip(calls, cycles)), 'invalid target pass count')
+        result['target_passes'] = median(calls)
+        result['target_pass_ms'] = median((pair[name]['total_ms'] - pair[name]['ttft_ms']) / n
+                                          for pair, n in zip(measured, calls))
+    return result
 
 
 def check_runtime(config, row, name, where):
@@ -97,7 +115,16 @@ def check_runtime(config, row, name, where):
         elif inkling:
             require(runtime['attention_layers'] == 48, f'{where}: wrong Inkling layer visits')
     if name == 'bq':
-        check_inkling_layout(runtime)
+        check_kernel_layout(runtime)
+        if 'target_passes' in engine:
+            require(cycles <= int(engine['target_passes']) <= min(cycles + 1, row['output'] - 1),
+                    f'{where}: invalid target pass count')
+        if 'write_behind_ms' in engine or 'write_wait_ms' in engine:
+            times = [float(engine.get(key, -1)) for key in ('write_behind_ms', 'write_wait_ms')]
+            require(all(0 <= t <= row['total_ms'] for t in times), f'{where}: invalid SSD timing')
+            if any(times):
+                require(config['cache'] == 'ssd' and row['cached'] < row['prompt'] and int(engine['snapshots']) > 0,
+                        f'{where}: unexpected background write')
         require(int(runtime['ple_bytes']) == (0 if inkling else 32 << 20), f'{where}: wrong PLE budget')
         require(runtime['activations'] == config['activations'][name] and runtime['draft'] == 'dflash2-bf16',
                 f'{where}: wrong activations or draft')
@@ -119,6 +146,28 @@ def check_runtime(config, row, name, where):
             require(not runtime['disk_limit_bytes'], f'{where}: unexpected disk cache')
 
 
+def check_pair(c, pair, label):
+    for name in ('bq', 'splash'):
+        row = pair[name]
+        where = f'{label} {name}'
+        require(row['prompt'] == c['tokens'] and row['output'] == c['generate'] >= 3,
+                f'{where}: wrong token counts')
+        check_runtime(c, row, name, where)
+        if c['record_text']:
+            require(digest(row['text'].encode()) == row['text_sha256'], f'{where}: wrong text hash')
+        expected = {'cold': ['miss'], 'hot': ['memory'], 'ssd': ['disk', 'ssd']}[c['cache']]
+        require(row['source'] in expected and 0 <= row['cached'] <= c['tokens']
+                and (row['cached'] == 0) == (c['cache'] == 'cold'), f'{where}: wrong cache state')
+        if 'cache_prefix_tokens' in c:
+            require(row['cached'] == c['cache_prefix_tokens'], f'{where}: wrong cached prefix length')
+        require(0 < row['ttft_ms'] < row['total_ms'] and 0 < row['engine_peak_bytes'] <= c['memory'] << 20,
+                f'{where}: invalid timing or memory')
+        require(math.isclose(row['decode_tok_s'], 1000 * (row['output'] - 1) /
+                             (row['total_ms'] - row['ttft_ms']), rel_tol=1e-8), f'{where}: decode rate')
+        require(math.isclose(row['prefill_tok_s'], 1000 * (row['prompt'] - row['cached']) /
+                             row['ttft_ms'], rel_tol=1e-8), f'{where}: prefill rate')
+
+
 def read_pairs(path):
     with path.open() as f:
         lines = [json.loads(line) for line in f]
@@ -126,6 +175,10 @@ def read_pairs(path):
             f'{path}: not a complete 3+10 report')
     c = lines[0]['config']
     check_identity(c, path)
+    if 'cache_prefix_tokens' in c or 'cache_seed_ids' in c:
+        prefix = c.get('cache_prefix_tokens')
+        require(prefix is not None and cache_seed(c['ids'], prefix, c['cache']) == c.get('cache_seed_ids'),
+                f'{path}: inconsistent cache seed')
     require(c['weights'] == 'original' and not c['smoke'] and c['warmup'] >= 3 and c['runs'] >= 10,
             f'{path}: diagnostic or insufficient measurements')
     require(len(c['ids']) == c['tokens'] and len(lines) == 2 + c['warmup'] + c['runs'],
@@ -135,27 +188,13 @@ def read_pairs(path):
     measured = []
     for i, pair in enumerate(lines[1:-1], -c['warmup']):
         require(pair['round'] == i and pair['warmup'] == (i < 0), f'{path}: wrong round {i}')
-        for name in ('bq', 'splash'):
-            row = pair[name]
-            where = f'{path} round {i} {name}'
-            require(row['prompt'] == c['tokens'] and row['output'] == c['generate'] >= 3,
-                    f'{where}: wrong token counts')
-            check_runtime(c, row, name, where)
-            if c['record_text']:
-                require(digest(row['text'].encode()) == row['text_sha256'], f'{where}: wrong text hash')
-            expected = {'cold': ['miss'], 'hot': ['memory'], 'ssd': ['disk', 'ssd']}[c['cache']]
-            require(row['source'] in expected and 0 <= row['cached'] <= c['tokens']
-                    and (row['cached'] == 0) == (c['cache'] == 'cold'), f'{where}: wrong cache state')
-            require(0 < row['ttft_ms'] < row['total_ms'] and 0 < row['engine_peak_bytes'] <= c['memory'] << 20,
-                    f'{where}: invalid timing or memory')
-            require(math.isclose(row['decode_tok_s'], 1000 * (row['output'] - 1) /
-                                 (row['total_ms'] - row['ttft_ms']), rel_tol=1e-8), f'{where}: decode rate')
-            require(math.isclose(row['prefill_tok_s'], 1000 * (row['prompt'] - row['cached']) /
-                                 row['ttft_ms'], rel_tol=1e-8), f'{where}: prefill rate')
+        check_pair(c, pair, f'{path} round {i}')
         if i >= 0:
             measured.append(pair)
-    require(len({p['bq']['runtime'].get('inkling_kernels') for p in lines[1:-1]}) == 1,
-            f'{path}: Inkling kernels changed between rounds')
+    require(len({check_kernel_layout(p['bq']['runtime']) for p in lines[1:-1]}) == 1,
+            f'{path}: BQEngine kernels changed between rounds')
+    require(len({'target_passes' in p['bq']['engine'] for p in lines[1:-1]}) == 1,
+            f'{path}: incomplete target pass counts')
     summary = summarize(measured)
     require(summary == lines[-1]['summary'], f'{path}: summary differs from measurements')
     return c, summary, measured
@@ -215,8 +254,9 @@ def main():
         print(f'{path.name}  {c["case"]} {c["tokens"]} → {c["generate"]}  {c["cache"]} / {c["rows"]}  '
               f'T={c["temperature"]}  build={c["binary_sha256"][:12]}')
         settings = measured[0]['bq']['runtime']
-        if 'inkling_kernels' in settings:
-            print(f'  BQ Inkling {settings["inkling_kernels"]}  draft projection {settings["draft_projection"]}')
+        layout = check_kernel_layout(settings)
+        if layout:
+            print(f'  BQ {layout[0]} {layout[1]}  draft projection {settings["draft_projection"]}')
         print('  metric                 BQ median        P95      stdev     Splash median        P95      stdev    BQ/Splash')
         for key, ratio in s['comparison'].items():
             a, b = s['bq'][key], s['splash'][key]
@@ -228,6 +268,9 @@ def main():
             print(f'  {name:6} unique_texts={s["unique_texts"][name]}  '
                   f'medians  cycles={v["cycles"]:g}  accepted={v["accepted"]:g}  '
                   f'proposed={v["proposed"]:g}  client_ms_per_cycle={v["cycle_ms"]:.2f}')
+            if 'target_passes' in v:
+                print(f'         including target-only tail  target_passes={v["target_passes"]:g}  '
+                      f'client_ms_per_target_pass={v["target_pass_ms"]:.2f}')
         if args.baseline_dir:
             previous = args.baseline_dir / path.name
             before = read_pairs(previous)

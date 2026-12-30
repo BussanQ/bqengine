@@ -119,7 +119,7 @@ impl Draws {
             return;
         }
         let b = b.into();
-        if pass.uses_inkling_tiles() {
+        if pass.uses_inkling_tiles() || pass.uses_qwen_tiles() {
             let mut params = [0; HISTORY_ROWS + 4];
             params[..3].copy_from_slice(&self.sampling.noise_params());
             params[3] = b.vocab as u32;

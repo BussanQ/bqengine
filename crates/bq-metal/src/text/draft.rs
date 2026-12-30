@@ -7,6 +7,22 @@ use crate::Buffer;
 use anyhow::{ensure, Result};
 use bq_formats::DFlash2;
 
+// Splash QwenHybridLayout / DFlashDraft::proposesFrom. Include the
+// anchor and up to 63 committed IDs. Special tokens stay in every subset.
+pub(super) const TRAILING: usize = 248_000;
+fn draft_leading(history: &[u32], anchor: u32) -> usize {
+    let high = std::iter::once(anchor)
+        .chain(history.iter().rev().take(63).copied())
+        .filter(|&id| id < TRAILING as u32)
+        .max()
+        .unwrap_or(0);
+    match high {
+        0..95_744 => 95_744,
+        95_744..148_288 => 148_288,
+        _ => TRAILING,
+    }
+}
+
 pub(super) struct Load<'a> {
     pub(super) gpu: &'a Gpu,
     pub(super) file: &'a DFlash2,
@@ -17,14 +33,34 @@ impl Load<'_> {
         let m = self
             .file
             .tensor(&format!("{}{name}.weight", self.prefix), &[rows, cols])?;
-        if self.gpu.inkling_tiles() {
-            return self.gpu.pack_inkling(m, rows, None, true);
+        if self.gpu.inkling_tiles() || self.gpu.qwen_tiles() {
+            return self.gpu.pack_tiles(m, rows, None, true);
         }
         self.gpu.linear(m, rows)
     }
     pub(super) fn values(&self, name: &str, dims: &[usize]) -> Result<Buffer> {
         let key = format!("{}{name}", self.prefix);
         self.gpu.values(self.file.tensor(&key, dims)?, &key)
+    }
+}
+
+fn norm(p: &Pass<'_>, input: &Buffer, weight: &Buffer, out: &Buffer) {
+    if p.uses_qwen_tiles() {
+        p.grid("qwen_draft_norm", (p.n, 1), 8, &[input, weight, out], &[]);
+    } else {
+        p.norm(input, weight, out, 1);
+    }
+}
+
+fn draft_rope(p: &Pass<'_>, b: &Work, pos: u32) {
+    if let Some(rotary) = &b.rotary {
+        p.grid(
+            "qwen_draft_rope",
+            (p.n, 1),
+            2,
+            &[&rotary.draft, &rotary.table],
+            &[pos],
+        );
     }
 }
 
@@ -42,7 +78,7 @@ impl Conv {
         })
     }
     fn input(&self, p: &Pass<'_>, b: &Work) {
-        p.norm(&b.hidden, &self.norm, &b.norm, 1);
+        norm(p, &b.hidden, &self.norm, &b.norm);
         p.mul(&self.dynamic, &b.norm, &b.dynamic);
         p.run(
             "draft_conv",
@@ -52,6 +88,15 @@ impl Conv {
         );
     }
     fn residual(&self, p: &Pass<'_>, b: &Work) {
+        if p.uses_qwen_tiles() {
+            return p.grid(
+                "qwen_draft_conv",
+                (8, p.n),
+                8,
+                &[&b.output, &b.dynamic, &self.base, &b.hidden],
+                &[],
+            );
+        }
         p.run(
             "draft_residual",
             64,
@@ -91,21 +136,80 @@ impl Block {
         })
     }
     fn kv(&self, p: &Pass<'_>, b: &Work, cache: &Buffer, pos: u32) {
-        p.mul(&self.k, &b.mixed, &b.key);
-        p.mul(&self.v, &b.mixed, &b.value);
+        p.joint(&b.mixed, &[(&self.k, &b.key), (&self.v, &b.value)]);
+        if let Some(rotary) = &b.rotary {
+            return p.grid(
+                "qwen_draft_qkv",
+                (2, p.n),
+                8,
+                &[
+                    &b.qkvz,
+                    &b.key,
+                    &b.value,
+                    &self.qn,
+                    &self.kn,
+                    &rotary.table,
+                    cache,
+                    &b.query,
+                ],
+                &[pos, p.n as u32, 1],
+            );
+        }
         p.run("draft_kv", 2, &[&b.key, &b.value, &self.kn, cache], &[pos]);
     }
     fn noise(&self, p: &Pass<'_>, b: &Work, cache: &Buffer, pos: u32) {
         self.attention.input(p, b);
-        p.mul(&self.q, &b.mixed, &b.qkvz);
-        self.kv(p, b, cache, pos);
-        p.run("draft_q", 16, &[&b.qkvz, &self.qn, &b.query], &[pos]);
-        p.attend(b, cache, pos, 128);
+        if let Some(rotary) = &b.rotary {
+            p.joint(
+                &b.mixed,
+                &[(&self.q, &b.qkvz), (&self.k, &b.key), (&self.v, &b.value)],
+            );
+            p.grid(
+                "qwen_draft_qkv",
+                (18, 8),
+                8,
+                &[
+                    &b.qkvz,
+                    &b.key,
+                    &b.value,
+                    &self.qn,
+                    &self.kn,
+                    &rotary.table,
+                    cache,
+                    &b.query,
+                ],
+                &[pos, p.n as u32, 0],
+            );
+            let tiles = (pos as usize).min(super::DRAFT_WINDOW).div_ceil(128);
+            if tiles > 0 {
+                p.grid(
+                    "qwen_draft_window",
+                    (tiles * 8, 2),
+                    8,
+                    &[cache, &b.scratch],
+                    &[pos],
+                );
+            }
+            // The QKV projection is dead. Reuse it for four groups of
+            // four 32 x (128 + 2) attention partials.
+            p.grid(
+                "qwen_draft_attend",
+                (4, 4),
+                8,
+                &[&b.query, &b.scratch, &b.qkvz],
+                &[pos],
+            );
+            p.grid("qwen_draft_reduce", (4, 1), 8, &[&b.qkvz, &b.context], &[]);
+        } else {
+            p.mul(&self.q, &b.mixed, &b.qkvz);
+            self.kv(p, b, cache, pos);
+            p.run("draft_q", 16, &[&b.qkvz, &self.qn, &b.query], &[pos]);
+            p.attend(b, cache, pos, 128);
+        }
         p.mul(&self.o, &b.context, &b.output);
         self.attention.residual(p, b);
         self.ffn.input(p, b);
-        p.mul(&self.gate, &b.mixed, &b.gate);
-        p.mul(&self.up, &b.mixed, &b.up);
+        p.joint(&b.mixed, &[(&self.gate, &b.gate), (&self.up, &b.up)]);
         p.run("swiglu", 192, &[&b.gate, &b.up, &b.gated], &[6144]);
         p.mul(&self.down, &b.gated, &b.output);
         self.ffn.residual(p, b);
@@ -135,6 +239,10 @@ impl Draft {
         let codebook = |name| gpu.metal.upload(file.tensor(name, &[VOCAB, 256])?.bytes());
         let prev = codebook("candidate_selector.predecessor_codebook")?;
         let next = codebook("candidate_selector.successor_codebook")?;
+        // These two BF16 tables are not packed Linear projections.
+        // Both are first read after the entire prompt is processed.
+        gpu.track_draft_weight(&prev);
+        gpu.track_draft_weight(&next);
         let mut blocks = Vec::new();
         for i in 0..5 {
             l.prefix = format!("layers.{i}.");
@@ -160,21 +268,36 @@ impl Draft {
     }
     pub fn inject(&self, p: &Pass<'_>, b: &Work, s: &State, pos: u32) {
         p.mul(&self.fc, &b.taps, &b.output);
-        p.norm(&b.output, &self.hidden_norm, &b.mixed, 1);
+        norm(p, &b.output, &self.hidden_norm, &b.mixed);
+        draft_rope(p, b, pos);
         for (block, cache) in self.blocks.iter().zip(&s.draft) {
             block.kv(p, b, cache, pos);
         }
     }
-    pub fn propose(&self, p: &Pass<'_>, b: &Work, s: &State, head: &Linear, pos: u32, anchor: u32) {
+    pub fn propose(
+        &self,
+        p: &Pass<'_>,
+        b: &Work,
+        s: &State,
+        head: &Linear,
+        history: &[u32],
+        anchor: u32,
+    ) {
+        let pos = history.len() as u32;
+        draft_rope(p, b, pos);
         for (block, cache) in self.blocks.iter().zip(&s.draft) {
             block.noise(p, b, cache, pos);
         }
-        p.norm(&b.hidden, &self.norm, &b.mixed, 1);
+        norm(p, &b.hidden, &self.norm, &b.mixed);
         // The anchor isn't a prediction. Skip its expensive vocabulary projection.
         let n = p.n - 1;
-        p.rows(head, &b.mixed, b.logits(), 1, n);
+        if p.uses_qwen_tiles() {
+            p.qwen_draft_head(b, head, draft_leading(history, anchor));
+        } else {
+            p.rows(head, &b.mixed, b.logits(), 1, n);
+            p.rank(b, n, 16);
+        }
         p.rows(&self.gate, &b.mixed, &b.active, 1, n);
-        p.rank(b, n, 16);
         p.dispatch(
             "transition",
             256,
@@ -191,11 +314,21 @@ pub(super) fn proposals(
     anchor: u32,
     mode: super::VerifyRows,
     stop: impl Fn(u32) -> bool,
+    history: Option<&[u32]>,
 ) -> Result<super::tree::Tree> {
     let mut top = [0.; 7 * 16 * 2];
     let mut lattice = [0.; 7 * 256];
     gpu::get(&b.top, 0, &mut top[..n * 32]);
     gpu::get(&b.scratch, 0, &mut lattice[..n * 256]);
+    if let Some(history) = history {
+        return super::selector::select::<VOCAB>(
+            &top[..n * 32],
+            &lattice[..n * 256],
+            history,
+            mode,
+            stop,
+        );
+    }
     select(
         &top[..n * 32],
         &lattice[..n * 256],
@@ -293,6 +426,20 @@ pub(super) fn select(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn draft_ranges_follow_the_last_64_ids_including_the_anchor() {
+        assert_eq!(draft_leading(&[], 95_743), 95_744);
+        assert_eq!(draft_leading(&[1, 2], 95_744), 148_288);
+        assert_eq!(draft_leading(&[148_287, 248_000], 248_319), 148_288);
+        assert_eq!(draft_leading(&[148_288], 0), TRAILING);
+        assert_eq!(draft_leading(&[], 247_999), TRAILING);
+        let mut history = [248_000; 64];
+        history[0] = 200_000;
+        assert_eq!(draft_leading(&history, 0), 95_744);
+        history[1] = 200_000;
+        assert_eq!(draft_leading(&history, 0), TRAILING);
+    }
+
     #[test]
     fn selector_conditions_on_predecessor() {
         let mut pairs = [0.; 64];

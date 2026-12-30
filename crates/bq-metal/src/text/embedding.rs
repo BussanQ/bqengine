@@ -7,6 +7,7 @@ use bq_tensor::Matrix;
 
 pub(super) struct Embeddings<'a> {
     pub tokens: Matrix<'a>,
+    round_tokens: bool,
     table: Matrix<'a>,
     heads: [(u64, u64); 16],
     multipliers: [u64; 3],
@@ -16,7 +17,7 @@ pub(super) struct Embeddings<'a> {
     values: Vec<f32>,
 }
 impl<'a> Embeddings<'a> {
-    pub fn new(model: &'a Weights, rows: usize) -> Result<Self> {
+    pub fn new(model: &'a Weights, rows: usize, round_tokens: bool) -> Result<Self> {
         let h = model.header();
         let tokens = model.tensor("token_embd.weight", &[2048, VOCAB])?;
         let offsets = h.integers("qwen4exp.ple.head_offsets")?;
@@ -50,6 +51,7 @@ impl<'a> Embeddings<'a> {
         let eos = u32::try_from(h.integer("qwen4exp.ple.eos_token_id")?)?;
         Ok(Self {
             tokens,
+            round_tokens,
             table,
             heads,
             multipliers,
@@ -59,11 +61,22 @@ impl<'a> Embeddings<'a> {
             values: Vec::new(),
         })
     }
+    fn token(&self, id: u32, x: &mut [f32; 2048]) -> Result<()> {
+        decode_row(self.tokens, id as usize, x)?;
+        // gguf_embed_iq4nl rounds before copying into the four FP32 streams.
+        if self.round_tokens {
+            for v in x {
+                let bits = v.to_bits();
+                *v = f32::from_bits(bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) & 0xffff0000);
+            }
+        }
+        Ok(())
+    }
     pub fn noise(&self, anchor: u32, n: usize, work: &Work) -> Result<()> {
         let mut row = [0.; 2048];
-        decode_row(self.tokens, anchor as usize, &mut row)?;
+        self.token(anchor, &mut row)?;
         put(&work.hidden, 0, &row);
-        decode_row(self.tokens, bq_formats::DFlash2::MASK as usize, &mut row)?;
+        self.token(bq_formats::DFlash2::MASK, &mut row)?;
         for t in 1..n {
             put(&work.hidden, t * 2048, &row);
         }
@@ -83,7 +96,7 @@ impl<'a> Embeddings<'a> {
         {
             *dst = id;
         }
-        let mut recent = [committed; super::BATCH];
+        let mut recent = [committed; super::QWEN_TILE_BATCH];
         let mut x = [0.; 2048];
         self.keys.clear();
         for (t, &id) in input.iter().enumerate() {
@@ -97,7 +110,7 @@ impl<'a> Embeddings<'a> {
             } else {
                 [id, prev[0]]
             };
-            decode_row(self.tokens, id as usize, &mut x)?;
+            self.token(id, &mut x)?;
             for k in 0..4 {
                 put(&work.hidden, (t * 4 + k) * 2048, &x);
             }

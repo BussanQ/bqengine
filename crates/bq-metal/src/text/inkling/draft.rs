@@ -186,7 +186,7 @@ impl Draft {
         gpu::get(&b.top, 0, &mut top[..n * 32]);
         gpu::get(&b.mix, 0, &mut scores[..n * 256]);
         if let Some(history) = history {
-            return super::selector::select(
+            return super::super::selector::select::<VOCAB>(
                 &top[..n * 32],
                 &scores[..n * 256],
                 history,

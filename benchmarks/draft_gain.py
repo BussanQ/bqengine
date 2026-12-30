@@ -8,7 +8,7 @@ import shutil
 import statistics as st
 import tempfile
 
-from compare import check_inkling_layout, digest, engine, identity, machine, manifest, model_files, require
+from compare import check_kernel_layout, digest, engine, identity, machine, manifest, model_files, require
 from report import read_report
 
 
@@ -21,12 +21,15 @@ def summarize(config, rows):
         for mode in ('off', 'on'):
             r = pair[mode]
             settings, stats = r['runtime'], r['engine']
-            check_inkling_layout(settings)
-            require(settings.get('inkling_kernels') == pair['off']['runtime'].get('inkling_kernels'),
+            require(check_kernel_layout(settings) == check_kernel_layout(pair['off']['runtime']),
                     'different target kernels with DFlash2')
             require(settings['draft'] == ('off' if mode == 'off' else 'dflash2-bf16')
                     and (int(stats['cycles']) == 0 if mode == 'off' else int(stats['cycles']) > 0),
                     'wrong verification path')
+            if 'target_passes' in stats:
+                calls, cycles = int(stats['target_passes']), int(stats['cycles'])
+                require(calls == config['generate'] - 1 if mode == 'off' else cycles <= calls <= cycles + 1,
+                        'wrong number of target passes')
             require(settings['activations'] == config['activations']['bq']
                     and settings['kv'] == config['kv'] and settings['state'] == config['state']
                     and settings['verify_rows'] == config['rows']

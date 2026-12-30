@@ -8,7 +8,8 @@ import subprocess as sp
 import tempfile
 import uuid
 
-from compare import configure_model, digest, engine, identity, inkling, machine, manifest, model_files, require
+from compare import (check_kernel_layout, configure_model, digest, engine, identity, inkling,
+                     machine, manifest, model_files, require)
 
 
 # Each task specifies an unambiguous output. Keep all cases and failures in the
@@ -97,11 +98,16 @@ def main():
             items.append(dict(group=group, prompt=prompt, ids=ids, expected=expected))
 
         names = ('bq', 'splash', 'target') if a.check_target else ('bq', 'splash')
+        runtime = {}
         for name in names:
             require(before == [identity(f) for f in files], 'model files changed')
             keep_ids = a.check_target and name != 'splash'
             with engine(a, 'bq' if name == 'target' else name, tmp,
-                        target_only=name == 'target', keep_ids=keep_ids) as (request, _):
+                        target_only=name == 'target', keep_ids=keep_ids) as (request, settings):
+                runtime[name] = settings
+                if name == 'target':
+                    require(check_kernel_layout(settings) == check_kernel_layout(runtime['bq']),
+                            'different target kernels with DFlash2')
                 for i, item in enumerate(items):
                     r = request(item['ids'], uuid.uuid4().hex)
                     require(r['prompt'] == len(item['ids']) and not r['cached'], 'wrong input or cache hit')
@@ -118,7 +124,8 @@ def main():
                     print(f'{name:6} {i+1:2} {item["group"]:4} {"ok" if passed else "failed"} {r["text"]!r}', flush=True)
             require(before == [identity(f) for f in files], 'model files changed')
         summary = scores(items, names)
-        json.dump(dict(config=config, results=items, summary=summary), out, ensure_ascii=False, indent=2)
+        json.dump(dict(config=config, runtime=runtime, results=items, summary=summary),
+                  out, ensure_ascii=False, indent=2)
         print(json.dumps(summary))
 
 

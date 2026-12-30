@@ -1,9 +1,12 @@
 //! Internal encoder. A forward pass (multiple tokens and all layers) uses one
 //! command buffer. No host round-trips for routing or intermediate activations.
+mod gguf_tiles;
 mod inkling_tiles;
+mod qwen_tiles;
 use crate::*;
 use bq_formats::Weights;
 use bq_tensor::{Kind, Matrix};
+use objc2_metal::{MTLResidencySet, MTLResidencySetDescriptor};
 use std::collections::HashMap;
 use std::ptr::NonNull;
 
@@ -98,7 +101,10 @@ pub(super) struct Gpu {
     pub activations: super::Activations,
     pub mapped_expert_bytes: std::cell::Cell<usize>,
     pub(super) inkling: bool,
-    ink_tiles: Option<inkling_tiles::Scratch>,
+    // Only immutable Qwen4 draft matrices and transition codebooks.
+    // No scratch, KV or GGUF upload buffers may enter this set.
+    draft_weights: Option<Retained<ProtocolObject<dyn MTLResidencySet>>>,
+    tiles: Option<gguf_tiles::Scratch>,
     kernels: HashMap<&'static str, Pipeline>,
 }
 
@@ -163,7 +169,8 @@ impl Gpu {
         let gpu = Self {
             metal,
             inkling,
-            ink_tiles: None,
+            draft_weights: None,
+            tiles: None,
             kernels,
             activations,
             mapped_expert_bytes: Default::default(),
@@ -223,21 +230,27 @@ impl Gpu {
         rows: usize,
         mapped: Option<(Buffer, usize)>,
     ) -> Result<Linear> {
-        if self.inkling_tiles() && inkling_tiles::uses_planes(m, rows) {
-            return self.pack_inkling(m, rows, mapped, false);
+        if self.qwen_tiles()
+            && (m.rows() != rows
+                || (rows.is_multiple_of(64) && matches!(m.kind(), Kind::Q8_0 | Kind::Q6K))
+                || (m.kind() == Kind::BF16 && m.cols() == 2048 && matches!(rows, 2048 | 8192)))
+        {
+            return self.pack_tiles(m, rows, mapped, false);
+        }
+        if self.inkling_tiles() && gguf_tiles::uses_planes(m, rows) {
+            return self.pack_tiles(m, rows, mapped, false);
         }
         // The router is stored as F32 in the GGUF. Like Splash, narrow it
         // only when every coefficient has an exact BF16 representation.
-        if self.inkling_tiles()
+        if self.tiles.is_some()
             && m.kind() == Kind::F32
-            && m.rows() == 128
-            && m.cols() == 2304
+            && matches!((m.rows(), m.cols()), (128, 2304) | (256, 2048))
             && rows == m.rows()
         {
             let words = m.bytes().as_chunks::<4>().0;
             ensure!(
                 words.iter().all(|&v| f32::from_le_bytes(v).is_finite()),
-                "nonfinite Inkling router"
+                "nonfinite router"
             );
             if words.iter().all(|v| v[0] == 0 && v[1] == 0) {
                 let data: Vec<_> = words
@@ -247,9 +260,9 @@ impl Gpu {
                 return Ok(Linear {
                     data: self.metal.upload(&data)?,
                     offset: 0,
-                    cols: 2304,
-                    rows: 128,
-                    stride: 4608,
+                    cols: m.cols() as u32,
+                    rows: m.rows() as u32,
+                    stride: m.cols() as u32 * 2,
                     kind: Kind::BF16,
                     packed_head: false,
                     planes: None,
@@ -310,6 +323,26 @@ impl Gpu {
         );
         self.metal.upload(&values)
     }
+    pub fn track_draft_weight(&self, data: &Buffer) {
+        if let Some(set) = &self.draft_weights {
+            set.addAllocation(ProtocolObject::from_ref(&**data));
+        }
+    }
+    pub fn begin_draft_weights(&mut self) {
+        debug_assert!(self.qwen_tiles());
+        // The device is already gated on Metal 4. Residency is an
+        // optimization: normal implicit buffer residency remains valid.
+        self.draft_weights = self
+            .metal
+            .device
+            .newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new())
+            .ok();
+    }
+    pub fn commit_draft_weights(&self) {
+        if let Some(set) = &self.draft_weights {
+            set.commit();
+        }
+    }
     pub fn allocated(&self) -> usize {
         self.metal.device.currentAllocatedSize()
     }
@@ -333,6 +366,14 @@ impl Gpu {
                 .queue
                 .commandBuffer()
                 .context("creating model command")?;
+            // A long prompt can leave most draft weights unused for
+            // minutes. Declare them for this prefill command only.
+            // Metal releases the request with the command buffer.
+            if phase == super::Phase::Prefill {
+                if let Some(set) = &self.draft_weights {
+                    cmd.useResidencySet(set);
+                }
+            }
             let encoder = cmd
                 .computeCommandEncoder()
                 .context("creating model encoder")?;
@@ -350,6 +391,7 @@ impl Gpu {
                 encoder: &encoder,
                 paths,
                 n,
+                last_prompt: false,
                 phase,
             });
             encoder.endEncoding();
@@ -451,9 +493,9 @@ pub(super) struct Linear {
     cols: u32,
     rows: u32,
     stride: u32,
-    kind: Kind,
+    pub(super) kind: Kind,
     pub(super) packed_head: bool,
-    planes: Option<inkling_tiles::Planes>,
+    planes: Option<gguf_tiles::Planes>,
 }
 pub(super) struct Load<'a> {
     pub gpu: &'a Gpu,
@@ -506,9 +548,22 @@ pub(super) struct Pass<'a> {
     encoder: &'a ProtocolObject<dyn MTLComputeCommandEncoder>,
     paths: &'a super::tree::Paths,
     pub n: usize,
+    last_prompt: bool,
     phase: super::Phase,
 }
 impl Pass<'_> {
+    /// Same encoder and straight paths, restricted to materialized row 0.
+    pub fn last_prompt_row(&self) -> Self {
+        debug_assert!(self.uses_qwen_tiles() && !self.decoding() && self.paths.0[0] == 0);
+        Self {
+            n: 1,
+            last_prompt: true,
+            ..*self
+        }
+    }
+    pub fn final_prompt(&self) -> bool {
+        self.last_prompt
+    }
     pub fn decoding(&self) -> bool {
         self.phase == super::Phase::Decode
     }
@@ -587,9 +642,11 @@ impl Pass<'_> {
         if let Some(layout) = w.planes {
             return self.packed_projection(w, layout, x, y, start, n);
         }
-        if self.uses_inkling_tiles()
-            && w.cols == 2304
-            && matches!(w.rows, 24 | 32 | 128)
+        if self.gpu.tiles.is_some()
+            && matches!(
+                (w.cols, w.rows),
+                (2304, 24 | 32 | 128) | (2048, 128 | 256 | 512)
+            )
             && matches!(w.kind, Kind::F32 | Kind::BF16)
         {
             let kernel = if w.kind == Kind::BF16 {
@@ -904,7 +961,7 @@ impl Pass<'_> {
         } else {
             ("index_scores1", 1)
         };
-        assert!(self.n.next_multiple_of(tile) <= super::BATCH);
+        assert!(self.n.next_multiple_of(tile) <= self.gpu.qwen_batch());
         // Keep selections for all prompt rows. The much larger score matrix
         // only needs to survive until this chunk's top blocks are selected.
         for first in (0..self.n).step_by(super::state::INDEX_ROWS) {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check an Inkling fixed-tree diagnostic offline. No tokens are generated here."""
+"""Check an Inkling or Qwen4 fixed-tree diagnostic offline. No tokens are generated here."""
 import argparse
 import json
 import math
@@ -9,6 +9,14 @@ import statistics
 
 from compare import digest, require
 from report import read_pairs
+
+
+# The first generation of these diagnostics recorded only Inkling.
+def vocabulary(data):
+    sizes = {'Inkling-2-Mini': 200058, 'Qwen4-35B-A3B': 248320}
+    family = data.get('family', 'Inkling-2-Mini')
+    require(family in sizes, 'unsupported replay family')
+    return sizes[family]
 
 
 def retained_tokens(inputs, start, vocab=200058):
@@ -68,10 +76,12 @@ def prediction_differences(data):
     prefix, tokens = data['confirmed_prefix'], data['splash_output']
     require(len(prefix) < len(tokens) and tokens[:len(prefix)] == prefix, 'wrong reference continuation')
     require(data['target_predictions'].keys() == data['release_sha256'].keys(), 'missing predictions')
+    vocab = vocabulary(data)
+    require(all(type(token) is int and 0 <= token < vocab for token in tokens), 'invalid Splash token')
     differences = {}
     for name, predictions in data['target_predictions'].items():
         require(len(trees) == len(predictions)
-                and all(len(row) == 8 and all(type(x) is int and 0 <= x < 200058 for x in row)
+                and all(len(row) == 8 and all(type(x) is int and 0 <= x < vocab for x in row)
                         for row in predictions), f'{name}: expected eight predictions per tree')
         trace = [[tree['origin'], row] for tree, row in zip(trees, predictions)]
         sha = digest(json.dumps(trace, separators=(',', ':')).encode())
@@ -94,7 +104,7 @@ def check(path):
     require(data['warmup'] == config['warmup'] and data['runs'] == config['runs']
             and data['prompt_file'] == '../' + pairs.name, 'wrong source or run count')
     require(data['release_sha256']['tiled'] == config['binary_sha256'] and data['model'] == config['target']
-            and config['family'] == 'Inkling-2-Mini' and config['rows'] == 'all'
+            and config['family'] == data.get('family', 'Inkling-2-Mini') and config['rows'] == 'all'
             and config['cache'] == 'cold' and config['tokens'] == 512 and config['generate'] == 64
             and config['temperature'] == 0, 'wrong source workload')
     # Rotate who starts. Reverse each second block to also change neighbours.
@@ -108,7 +118,7 @@ def check(path):
     require(digest(prompt) == data['prompt_sha256'] and digest(pairs.read_bytes()) == data['source_sha256'],
             'source input or report changed')
     require(len(data['inputs']) == 12, 'expected the first twelve full-width cycles')
-    retained = retained_tokens(data['inputs'], len(config['ids']))
+    retained = retained_tokens(data['inputs'], len(config['ids']), vocabulary(data))
     require(retained == data['confirmed_prefix'] and len(data['splash_output']) == config['generate'],
             'wrong confirmed prefix')
     prediction_differences(data)

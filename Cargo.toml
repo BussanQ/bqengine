@@ -4,15 +4,25 @@ members = [
     "crates/bq-formats",
     "crates/bq-ops",
     "crates/bq-metal",
+    "crates/bq-dflash",
     "crates/bq-tokenizer",
     "crates/bq-cache",
+    "crates/bq-models",
+    "crates/bq-models/native",
+    "crates/bq-core",
+    "crates/bq-hub",
+    "crates/bq-vision",
+    "crates/bq-sampling",
+    "crates/bq-scheduler",
+    "crates/bq-engine",
+    "crates/bq-api",
     "crates/bq-cli",
 ]
 default-members = ["crates/bq-cli"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0-dev"
+version = "1.0.0-dev"
 edition = "2021"
 publish = false
 
@@ -20,6 +30,7 @@ publish = false
 bq-tensor = { path = "crates/bq-tensor" }
 bq-formats = { path = "crates/bq-formats" }
 bq-ops = { path = "crates/bq-ops" }
+bq-dflash = { path = "crates/bq-dflash" }
 bq-metal = { path = "crates/bq-metal" }
 bq-tokenizer = { path = "crates/bq-tokenizer" }
 bq-cache = { path = "crates/bq-cache" }
@@ -32,3 +43,18 @@ libc = "0.2"
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-metal = "0.3"
+bq-models = { path = "crates/bq-models" }
+bq-core = { path = "crates/bq-core" }
+bq-hub = { path = "crates/bq-hub" }
+bq-vision = { path = "crates/bq-vision" }
+bq-sampling = { path = "crates/bq-sampling" }
+bq-scheduler = { path = "crates/bq-scheduler" }
+bq-engine = { path = "crates/bq-engine" }
+bq-api = { path = "crates/bq-api" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["sync", "rt"] }
+sha2 = "0.10"
+tempfile = "3"
+base64 = "0.22"
+cc = { version = "1", features = ["parallel"] }

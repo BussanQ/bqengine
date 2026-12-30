@@ -3,7 +3,6 @@
 mod checkpoint;
 mod draft;
 mod layer;
-mod selector;
 mod state;
 use super::{
     gpu::{self, Gpu, Linear, Load, Pass},
@@ -188,18 +187,7 @@ fn project_logits(p: &Pass<'_>, b: &Work, head: &Linear, n: usize, proposal: boo
     );
 }
 
-/// Select the Inkling projection and attention implementation. The tiled
-/// implementation changes rounding and packs BF16 draft projections to AF4G64.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum InklingKernels {
-    /// Use tiled kernels on supported devices with BF16 activations and KV.
-    #[default]
-    Auto,
-    /// Keep the original GGUF and BF16 draft projections.
-    Standard,
-    /// Require tiled kernels. Fail instead of silently falling back.
-    Tiled,
-}
+use super::InklingKernels;
 
 pub struct Inkling<'a> {
     gpu: Gpu,
@@ -282,7 +270,7 @@ impl<'a> Inkling<'a> {
         gpu.metal.allocation_limit = limit;
         let compatible = activations == Activations::Bf16
             && format == KvFormat::Bf16
-            && gpu.supports_inkling_tiles();
+            && gpu.supports_gguf_tiles();
         ensure!(
             kernels != InklingKernels::Tiled || compatible,
             "tiled Inkling kernels require BF16 activations and KV, macOS 26 and Apple9 GPU lane pairs"
@@ -480,6 +468,7 @@ impl<'a> Inkling<'a> {
         self.high_water = self.high_water.max(self.pos + tentative);
         let Some(draft) = self.draft.as_ref().filter(|_| remaining > 1) else {
             let step = self.forward(&[anchor], &Paths::default(), Phase::Decode, 1, true)?;
+            self.stats.target_only_steps += 1;
             if !self.history.is_empty() {
                 self.history.push(anchor);
             }

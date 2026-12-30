@@ -1,0 +1,1 @@
+`nemochonk.jinja` 取自 [incoai/splash 1.9.3](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/server/nemochonk.jinja)，采用 [Apache-2.0](../../bq-models/native/LICENSE)。GGUF 分词模式和媒体标记按该版本的 `install/gguf.py`、`server/chat_format.py` 移植。运行时不执行模型目录内的脚本。
