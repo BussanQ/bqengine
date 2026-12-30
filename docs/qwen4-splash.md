@@ -283,7 +283,7 @@
 
 ## 复核方法
 
-测试于本地时间 2026 年 12 月 29 日至 30 日在同一台机器上进行。每个场景的配置记录了 UTC 开始时间。原始记录在本机 `benchmarks/results/2026-12-29/qwen4-xl-splash-tiles/`。结果目录按仓库忽略规则保存在本地。另有[含复核脚本的原始数据包](../benchmarks/results/2026-12-29/qwen4-xl-splash-evidence.zip)。报告复核步骤见[运行说明](../README.md#生成回归和独立对照)。以下 SHA-256 对应本次实际使用的构建和文件。
+测试于本地时间 2026 年 12 月 29 日至 30 日在同一台机器上进行。每个场景的配置记录了 UTC 开始时间。原始记录在本机 `benchmarks/results/2026-12-29/qwen4-xl-splash-tiles/`。结果目录按仓库忽略规则保存在本地。另有[含复核脚本的原始数据包](../benchmarks/results/2026-12-29/qwen4-xl-splash-evidence.zip)。报告复核步骤见[自检、单算子基准与对照测试](benchmarks.md#生成回归和独立对照)。以下 SHA-256 对应本次实际使用的构建和文件。
 
 | 文件或构建 | SHA-256 |
 |---|---|
@@ -300,7 +300,7 @@
 
 ### 重跑性能对照
 
-先按[模型运行说明](../README.md#qwen4-本地生成与缓存)设置 `MODEL`、`DRAFT` 并构建 Release。在项目根目录运行，输出到新目录。对照时每次只运行一个模型进程。32K 和 128K 冷请求需要反复读取完整前缀，耗时较长。
+先按[模型运行说明](qwen4-run.md)设置 `MODEL`、`DRAFT` 并构建 Release。在项目根目录运行，输出到新目录。对照时每次只运行一个模型进程。32K 和 128K 冷请求需要反复读取完整前缀，耗时较长。
 
 ```sh
 OUT=$(mktemp -d target/qwen4-pairs.XXXXXXXX)

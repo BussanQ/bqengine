@@ -28,10 +28,12 @@ impl<T: AsRef<[u8]>> Header<'_, T> {
             _ => bail!("invalid flag {key}"),
         }
     }
-    fn real(&self, key: &str) -> Result<f32> {
+    fn real(&self, key: &str) -> Result<f64> {
         let n = self.file.real(&self.key(key))?;
         ensure!(n.is_finite(), "invalid number {key}");
-        Ok(n)
+        // Native descriptors check config.json decimals exactly. Preserve the
+        // shortest round-trip FLOAT32 spelling (e.g. Inkling's 1e-6 epsilon).
+        n.to_string().parse().context("invalid GGUF decimal")
     }
     fn array(&self, key: &str) -> Result<Vec<u64>> {
         let mut items = self.file.integers(&self.key(key))?;
@@ -453,4 +455,32 @@ pub(crate) fn projector(config: &mut Value, family: Family, file: &Gguf) -> Resu
     };
     config["vision_config"] = v;
     Ok(())
+}
+
+#[test]
+fn gguf_inkling_epsilon_matches_decimal_config() {
+    let key = "inkling2_loop.attention.layer_norm_rms_epsilon";
+    let mut bytes = b"GGUF".to_vec();
+    bytes.extend(3_u32.to_le_bytes());
+    bytes.extend(0_u64.to_le_bytes());
+    bytes.extend(1_u64.to_le_bytes());
+    bytes.extend((key.len() as u64).to_le_bytes());
+    bytes.extend(key.as_bytes());
+    bytes.extend(6_u32.to_le_bytes()); // GGUF_TYPE_FLOAT32
+    bytes.extend(1e-6_f32.to_le_bytes());
+    let file = Gguf::parse(&bytes).unwrap();
+    let header = Header {
+        file: &file,
+        prefix: "inkling2_loop",
+        layers: 0,
+        total: 0,
+    };
+    let mut config = json!({});
+    header
+        .reals(
+            &mut config,
+            &[("rms_norm_eps", "attention.layer_norm_rms_epsilon")],
+        )
+        .unwrap();
+    assert_eq!(config["rms_norm_eps"], json!(1e-6_f64));
 }
