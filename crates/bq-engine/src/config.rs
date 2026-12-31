@@ -2,6 +2,7 @@ use crate::{MediaLimits, ModelFiles, QueueLimits};
 use anyhow::{ensure, Result};
 use bq_hub::{cache_location, text_path, Assembly};
 use bq_models::Options;
+pub use bq_models::AUTO_DISK_BYTES;
 use sha2::{Digest, Sha256};
 use std::{path::PathBuf, time::Duration};
 
@@ -56,6 +57,7 @@ pub struct Config {
     pub media: MediaLimits,
     /// Zero uses the system's safe working set.
     pub memory_bytes: u64,
+    /// Automatic local SSD quota by default. Zero disables SSD caching.
     pub disk_bytes: u64,
     pub disk_write_bytes_per_day: u64,
     /// None with a positive disk budget enables temporary storage only.
@@ -85,7 +87,7 @@ impl Config {
             queue: QueueLimits::default(),
             media: MediaLimits::default(),
             memory_bytes: 0,
-            disk_bytes: 0,
+            disk_bytes: AUTO_DISK_BYTES,
             disk_write_bytes_per_day: 0,
             cache_dir: None,
             kv: Kv::Int8,
@@ -216,6 +218,8 @@ mod tests {
         c.lanes = 65;
         assert!(c.validate().is_err());
         c.lanes = 1;
+        assert_eq!(c.disk_bytes, bq_models::AUTO_DISK_BYTES);
+        c.disk_bytes = 0;
         c.cache_dir = Some("unused".into());
         assert!(c.validate().is_err());
         c.disk_bytes = 1 << 30;

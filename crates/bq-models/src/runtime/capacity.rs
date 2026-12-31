@@ -1,6 +1,5 @@
-//! Admission reserves room for each request up to its declared output
-//! limit. Cached pages are evictable, active state and sparse indices are
-//! not. A long job can wait for a lane to drain without failing its peers.
+//! Charge the whole prompt, but only a rolling headroom for output. Each
+//! decode step also checks the actual page growth against both budgets.
 use crate::state::{
     cold::{DENSE, RECENT},
     Geometry, ALIGN, CHUNK, PAGE, VERIFY,
@@ -63,6 +62,25 @@ impl Footprint {
             disk: (pages.saturating_sub(DENSE + RECENT) as u64) * self.disk,
         }
     }
+    /// A lane may grow beyond this reservation. Reprice it at its current
+    /// position on every admission, including while waiting for a mask.
+    pub fn admission(self, input: usize, pos: usize, max_tokens: u32) -> Room {
+        const HEADROOM: usize = 512;
+        let end = input + max_tokens as usize;
+        self.pages(end.min(pos.max(input) + HEADROOM))
+    }
+
+    /// Additional *committed* pages for the next verification. The fixed
+    /// per-lane allowance covers speculative rows beyond the output limit.
+    pub fn growth(self, pos: usize, remaining: usize) -> Room {
+        let before = self.pages(pos);
+        let after = self.pages(pos + remaining.min(VERIFY));
+        Room {
+            memory: after.memory - before.memory,
+            disk: after.disk - before.disk,
+        }
+    }
+
     pub fn resident_pages(self, memory: usize) -> usize {
         let max_windows = (self.history + CHUNK + PAGE - 1).div_ceil(PAGE);
         let first = (memory / (self.page + self.window)).min(max_windows);
@@ -95,6 +113,29 @@ mod tests {
         }
     }
     #[test]
+    fn four_unbounded_answers_share_a_single_window() {
+        let sizes = Footprint {
+            page: 128,
+            window: 0,
+            history: 0,
+            index: 0,
+            disk: 0,
+        };
+        let mut room = sizes.pages(4096);
+        for _ in 0..4 {
+            assert!(room.reserve(sizes.admission(512, 0, 1_048_576 - 512)));
+        }
+        assert_eq!(room.memory, 0);
+        assert_eq!(
+            sizes.admission(512, 2048, 4096).memory,
+            sizes.pages(2560).memory
+        );
+        assert_eq!(sizes.admission(512, 0, 16).memory, sizes.pages(528).memory);
+        assert!(room.reserve(sizes.growth(2561, 16)));
+        assert!(!room.reserve(sizes.growth(2560, 16)));
+    }
+
+    #[test]
     fn sparse_prefix_still_needs_indices_and_disk() {
         let sizes = Footprint {
             page: 128,
@@ -106,6 +147,9 @@ mod tests {
         let mut a = sizes.pages(8192);
         let b = sizes.pages(8192 + PAGE);
         assert_eq!(b.disk - a.disk, 112);
+        assert_eq!(sizes.growth(8192, 1).disk, 112);
+        assert_eq!(sizes.growth(8192, 1).memory, 16);
+        assert_eq!(sizes.admission(256, 0, 1_000_000).disk, 0);
         assert_eq!(b.memory - a.memory, 16);
         a.memory = b.memory;
         assert!(!a.reserve(b));

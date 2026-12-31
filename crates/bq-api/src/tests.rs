@@ -201,3 +201,32 @@ fn invalid_api_fields_never_default_silently() {
         assert!(Call::parse(Protocol::Chat, &body).is_err(), "{field}");
     }
 }
+
+#[test]
+fn implicit_output_limit_respects_protocol_and_explicit_limits() {
+    let chat = json!({"messages":[{"role":"user","content":"天空为什么是蓝色"}]});
+    let parse = Call::parse;
+    for (protocol, mut body, fields) in [
+        (
+            Protocol::Chat,
+            chat.clone(),
+            &["max_completion_tokens", "max_tokens"][..],
+        ),
+        (
+            Protocol::Responses,
+            json!({"input":"hi"}),
+            &["max_output_tokens"][..],
+        ),
+    ] {
+        body["thinking_token_budget"] = json!(512);
+        let request = parse(protocol, &body).unwrap().request;
+        assert_eq!(request.max_tokens, u32::MAX);
+        for field in fields {
+            body[*field] = json!(1024);
+            let explicit = parse(protocol, &body).unwrap().request;
+            assert_eq!(explicit.max_tokens, 1024);
+            body[*field] = Value::Null;
+        }
+    }
+    assert!(parse(Protocol::Messages, &chat).is_err());
+}

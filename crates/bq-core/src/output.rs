@@ -170,6 +170,8 @@ pub struct Status {
     pub expert_reads: u64,
     pub cache_bytes: u64,
     pub cache_disk_bytes: u64,
+    #[serde(default)]
+    pub cache_disk_limit: u64,
     pub memory_pressure: bool,
     pub prefill_batches: u64,
     pub decode_batches: u64,

@@ -1,13 +1,15 @@
-//! Local model resolution. The private assembly contains metadata and links,
+//! Cache-first model resolution. The private assembly contains metadata and links,
 //! never a second copy of the caller's checkpoint. It lives as long as the graph.
 mod config;
 mod draft;
+mod gguf;
+mod hub;
 
 use anyhow::{ensure, Context, Result};
 use base64::Engine as _;
 use bq_core::Family;
 use bq_formats::Gguf;
-pub use draft::Hub;
+pub use hub::Hub;
 use safetensors::tensor::Metadata;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -29,7 +31,7 @@ pub enum TokenizerSource {
 
 #[derive(Debug, Clone)]
 pub struct ModelFiles {
-    /// First GGUF part, a Safetensors snapshot or a preassembled model directory.
+    /// Local GGUF, Safetensors snapshot, assembled directory or owner/repo:variant.
     pub model: PathBuf,
     pub draft: Option<PathBuf>,
     pub tokenizer: Option<PathBuf>,
@@ -318,7 +320,10 @@ impl ModelFiles {
             !(self.projector.is_some() && self.language_only),
             "projector conflicts with language_only"
         );
-        let src = std::path::absolute(&self.model)?;
+        let remote = self
+            .hub
+            .resolve_gguf(&self.model, !self.language_only && self.projector.is_none())?;
+        let src = std::path::absolute(remote.as_ref().unwrap_or(&self.model))?;
         let assembled =
             src.is_dir() && src.join("target").is_dir() && src.join("model.json").is_file();
         let base = if src.is_file() {
@@ -381,6 +386,9 @@ impl ModelFiles {
             );
             links.all("target", &selected)?;
             let projector = self.projector.clone().or_else(|| {
+                if remote.is_some() {
+                    return gguf::projector(file);
+                }
                 if assembled {
                     Some(src.join("vision/mmproj.gguf"))
                 } else {
@@ -451,25 +459,25 @@ impl ModelFiles {
         let family =
             identify(format, vision, &config_file, None).context("checking model configuration")?;
         let mut near = vec![base.clone()];
-        if base.file_name().is_some_and(|n| n == "target") {
+        if remote.is_some() || base.file_name().is_some_and(|n| n == "target") {
             if let Some(p) = base.parent() {
                 near.push(p.into());
             }
         }
+        let mut hub = self.hub.clone();
+        hub.download |= remote.is_some() && self.draft.is_none();
         #[cfg(target_os = "macos")]
-        if self.hub.download {
+        if hub.download && !hub.is_offline() {
             bq_models::check_files(text_path(root)?, format, vision, false)
                 .context("checking target weights before download")?;
         }
-        let draft = self
-            .hub
-            .resolve_draft(family, self.draft.as_deref(), &near, |d| {
-                ensure!(
-                    identify(format, vision, &config_file, Some(d))? == family,
-                    "incompatible DFlash2"
-                );
-                Ok(())
-            })?;
+        let draft = hub.resolve_draft(family, self.draft.as_deref(), &near, |d| {
+            ensure!(
+                identify(format, vision, &config_file, Some(d))? == family,
+                "incompatible DFlash2"
+            );
+            Ok(())
+        })?;
         links.add("draft/config.json", &draft.join("config.json"))?;
         links.all("draft", &draft::payload(&draft)?)?;
         let lora = self

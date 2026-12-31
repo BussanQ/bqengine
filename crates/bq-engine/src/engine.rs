@@ -138,6 +138,29 @@ impl Model {
     }
 }
 
+fn resolve_output_limit(r: &mut Request, prompt: usize, context: u32) -> Result<()> {
+    ensure!(
+        prompt < context as usize,
+        "prompt leaves no output space in context of {context} tokens"
+    );
+    let available = context - prompt as u32;
+    if r.max_tokens > available {
+        // Keep an explicit thinking budget's share when a requested limit
+        // exceeds the window. The default has no requested ratio to preserve.
+        if let Some(budget) = r.thinking_budget {
+            let n = u64::from(available);
+            let b = u64::from(budget);
+            r.thinking_budget = Some(if r.max_tokens == u32::MAX {
+                budget.min(available - 1)
+            } else {
+                (b * n / u64::from(r.max_tokens).min(b + n)) as u32
+            });
+        }
+        r.max_tokens = available;
+    }
+    Ok(())
+}
+
 impl Frontend {
     fn render(&self, r: &mut Request, plan: Option<&Plan>) -> Result<(Rendered, Embeddings)> {
         let media = Prepared::from_request(r, self.codec.family, self.info.vision, self.media)?;
@@ -198,10 +221,7 @@ impl Frontend {
         r.validate()?;
         let plan = Plan::for_request(&r)?;
         let (rendered, embeddings) = self.render(&mut r, plan.as_ref())?;
-        ensure!(
-            rendered.ids.len() + r.max_tokens as usize <= context as usize,
-            "prompt and output exceed context of {context} tokens"
-        );
+        resolve_output_limit(&mut r, rendered.ids.len(), context)?;
         let constraint = if let Some(plan) = plan {
             let mut lock = self
                 .grammar
@@ -369,5 +389,28 @@ impl Engine {
     pub async fn shutdown_async(&self) -> Result<()> {
         let scheduler = self.scheduler.clone();
         tokio::task::spawn_blocking(move || scheduler.shutdown()).await?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_uses_remaining_context_and_respects_smaller_limits() {
+        let mut r = Request::user("hello");
+        resolve_output_limit(&mut r, 26, 4096).unwrap();
+        assert_eq!(r.max_tokens, 4070);
+        let mut explicit = r.with_max_tokens(2048);
+        resolve_output_limit(&mut explicit, 26, 4096).unwrap();
+        assert_eq!(explicit.max_tokens, 2048);
+        explicit.thinking_budget = Some(512);
+        resolve_output_limit(&mut explicit, 2304, 4096).unwrap();
+        assert_eq!(
+            (explicit.max_tokens, explicit.thinking_budget),
+            (1792, Some(448))
+        );
+        assert!(resolve_output_limit(&mut explicit, 4096, 4096).is_err());
+        assert!(resolve_output_limit(&mut explicit, 4097, 4096).is_err());
     }
 }

@@ -2,7 +2,7 @@
 //! No command borrows CPU memory after encoding. A completion ticket protects
 //! resources reached via Metal GPU address tables.
 mod warm;
-use super::{budget::Chain, request::Lane};
+use super::{budget::Chain, capacity::Footprint, request::Lane};
 use crate::{
     descriptor::Descriptor,
     gpu::{Compute, Encoded, Gpu, Ticket},
@@ -121,10 +121,17 @@ impl Device {
         }
         let storage = Storage::new(&gpu)?;
         let sampler = Sampler::new(&gpu, d.shape, lanes)?;
-        let reserve = geom.lane_bytes() * lanes
-            + context.min(512).div_ceil(32) * (geom.base_bytes() + geom.window)
-            + (640 << 20);
-        let stores = target_plan.stores(&gpu, d.shape, t.clone(), o, reserve)?;
+        // Give the first 64K of automatic context priority over expert
+        // slots. On smaller devices keep the minimum viable expert store.
+        let sizes = Footprint::new(geom, false);
+        let floor = sizes.pages(context.min(512)).memory;
+        let reserve = geom.lane_bytes() * lanes + floor + (640 << 20);
+        let preferred = if o.context == 0 {
+            sizes.pages(context.min(64 * 1024)).memory - floor
+        } else {
+            0
+        };
+        let stores = target_plan.stores(&gpu, d.shape, t.clone(), o, reserve, preferred)?;
         let experts = stores.as_ref().map(|s| s.stats.clone());
         let mut model = target_plan.load(&gpu, o.quantize_f16, stores)?;
         let adapter = weights::adapter::attach(

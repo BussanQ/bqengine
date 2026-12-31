@@ -349,7 +349,7 @@ Qwen4 的 PLE 表需要重点优化，上游也采用 SSD 按需读取方式降�
 
 ### 协议适配
 
-`bq-api` 适配 OpenAI Chat Completions、Responses 和 Anthropic Messages 的请求、流式事件与用量字段。宿主程序负责 HTTP 或 Unix Socket 监听、认证和 SSE 传输。BQEngine 本身无需监听网络端口。
+`bq-api` 适配 OpenAI Chat Completions、Responses 和 Anthropic Messages 的请求、流式事件与用量字段。CLI 的 `bqengine serve` 提供 HTTP 监听、可选密钥认证和 SSE 传输。直接使用 Rust 库时由宿主选择传输方式。
 
 ### 本地命令行
 

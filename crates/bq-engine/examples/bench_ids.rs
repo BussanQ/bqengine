@@ -21,6 +21,8 @@ fn main() -> anyhow::Result<()> {
             .context("expected MODEL DRAFT CONTEXT MEMORY_MIB LANES auto|all")
     };
     let mut cfg = Config::new(arg()?).with_draft(arg()?);
+    // compare_v1 also disables the SSD cache on the reference server.
+    cfg.disk_bytes = 0;
     cfg.context = arg()?.parse()?;
     cfg.memory_bytes = arg()?
         .parse::<u64>()?

@@ -19,6 +19,12 @@ pub enum Protocol {
     Responses,
     Messages,
 }
+impl Protocol {
+    /// Encode a reply after the host has moved the request into the engine.
+    pub fn response(self, response: &Response, model: &str) -> Value {
+        output::response(self, response, model, now())
+    }
+}
 impl FromStr for Protocol {
     type Err = anyhow::Error;
     fn from_str(s: &str) -> Result<Self> {
@@ -44,7 +50,7 @@ impl Call {
         input::parse(protocol, body)
     }
     pub fn response(&self, response: &Response, model: &str) -> Value {
-        output::response(self.protocol, response, model, now())
+        self.protocol.response(response, model)
     }
     pub fn encoder(&self, model: &str) -> Encoder {
         Encoder::new(self.protocol, model, self.include_usage)

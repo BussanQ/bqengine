@@ -247,6 +247,14 @@ pub(crate) struct Stores {
     pub banks: Vec<Option<Bank>>,
     pub stats: Rc<Stats>,
 }
+fn expert_limit(explicit: u64, free: usize, minimum: usize, preferred_kv: usize) -> usize {
+    if explicit != 0 {
+        (explicit as usize).min(free)
+    } else {
+        free.saturating_sub(preferred_kv).max(minimum).min(free)
+    }
+}
+
 impl Plan<'_> {
     /// An explicit budget is a ceiling for slots plus staging. Automatic
     /// mode leaves space for request lanes, scratch and one upload.
@@ -257,6 +265,7 @@ impl Plan<'_> {
         src: Rc<Source>,
         options: &crate::Options,
         reserve: usize,
+        preferred_kv: usize,
     ) -> Result<Option<Stores>> {
         let quant = options.quantize_f16;
         let mut kinds = BTreeMap::new();
@@ -309,17 +318,14 @@ impl Plan<'_> {
             .memory
             .budget
             .saturating_sub(gpu.memory.used.get() + reserve + other);
-        let limit = if options.expert_bytes == 0 {
-            free
-        } else {
-            (options.expert_bytes as usize).min(free)
-        };
+        let fixed = 3 * PAGE;
+        let floor = fixed + minimum + max_raw.next_multiple_of(PAGE);
+        let limit = expert_limit(options.expert_bytes, free, floor, preferred_kv);
         if limit >= all && free >= all + max_raw * shape.experts {
             return Ok(None);
         }
-        let fixed = 3 * PAGE;
         ensure!(
-            limit >= fixed + minimum + max_raw.next_multiple_of(PAGE),
+            limit >= floor,
             "expert cache needs at least {} MiB for staging and one slot per format",
             (fixed + minimum + max_raw).div_ceil(1 << 20)
         );
@@ -478,6 +484,13 @@ impl Bank {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn expert_limit_preserves_minimum_and_explicit_budgets() {
+        assert_eq!(expert_limit(0, 100, 15, 60), 40);
+        assert_eq!(expert_limit(0, 20, 15, 60), 15);
+        assert_eq!(expert_limit(0, 10, 15, 60), 10);
+        assert_eq!(expert_limit(90, 100, 15, 60), 90);
+    }
     #[test]
     fn pins_existing_hits_before_eviction() {
         let mut cache = Slots::new(2);

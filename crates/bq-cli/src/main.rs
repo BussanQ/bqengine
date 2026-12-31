@@ -11,6 +11,8 @@ mod bench;
 mod request;
 #[cfg(target_os = "macos")]
 mod run;
+#[cfg(target_os = "macos")]
+mod serve;
 
 #[derive(Parser)]
 #[command(
@@ -32,17 +34,28 @@ enum Command {
     /// 校验请求 JSON，不访问模型或网络
     Validate(request::Input),
     #[cfg(target_os = "macos")]
-    /// 检查本地模型、草稿和词表配置，不运行推理
+    /// 解析模型并检查权重、草稿和词表配置，不运行推理
     Describe(request::Source),
     #[cfg(target_os = "macos")]
     /// 在进程内处理协议 JSON，支持流式输出和并发批次
     Request(request::Run),
+    #[cfg(target_os = "macos")]
+    /// 启动 HTTP 服务，支持 Chat Completions、Responses、Messages 和 SSE 流式输出
+    Serve(serve::Serve),
     /// 检测 Metal 设备，编译内核并校验一次矩阵向量乘法
     Doctor,
     /// 检查 GGUF 中可以用于基准测试的矩阵与专家栈
-    Inspect { model: PathBuf },
-    /// 使用本地 GGUF 中的词表和合并规则
+    Inspect {
+        model: PathBuf,
+        /// 只使用本地模型和缓存
+        #[arg(long)]
+        offline: bool,
+    },
+    /// 使用 GGUF 中的词表和合并规则
     Tokenize {
+        /// 只使用本地模型和缓存
+        #[arg(long)]
+        offline: bool,
         #[arg(long)]
         model: PathBuf,
         #[arg(long)]
@@ -51,7 +64,7 @@ enum Command {
         chat: bool,
     },
     #[cfg(target_os = "macos")]
-    /// 使用本地 GGUF 在 Metal 上运行 Qwen4 或 Inkling-2-Mini 文本生成
+    /// 使用 GGUF 在 Metal 上运行 Qwen4 或 Inkling-2-Mini 文本生成
     Run(run::Run),
     /// 对照 Rust 标量参考实现与 Metal GEMV
     Bench(BenchArgs),
@@ -59,7 +72,10 @@ enum Command {
 
 #[derive(Args)]
 struct BenchArgs {
-    /// 本地 GGUF v3 文件（分片模型请指定包含目标张量的分片）
+    /// 只使用本地模型和缓存
+    #[arg(long)]
+    offline: bool,
+    /// GGUF v3 文件或仓库（仓库默认第一分片，其他分片请指定本地路径）
     #[arg(long, requires = "tensor", required_unless_present = "synthetic")]
     model: Option<PathBuf>,
     /// inspect 列出的完整张量名
@@ -91,6 +107,14 @@ fn main() -> Result<()> {
     }
 }
 
+fn gguf_path(model: PathBuf, offline: bool) -> Result<PathBuf> {
+    let hub = bq_engine::Hub {
+        offline,
+        ..Default::default()
+    };
+    Ok(hub.resolve_gguf(&model, false)?.unwrap_or(model))
+}
+
 fn execute() -> Result<()> {
     match Cli::parse().command {
         #[cfg(target_os = "macos")]
@@ -101,7 +125,10 @@ fn execute() -> Result<()> {
         Command::Describe(input) => request::describe(input),
         #[cfg(target_os = "macos")]
         Command::Request(args) => request::run(args),
-        Command::Inspect { model } => {
+        #[cfg(target_os = "macos")]
+        Command::Serve(args) => serve::run(args),
+        Command::Inspect { model, offline } => {
+            let model = gguf_path(model, offline)?;
             let file = Gguf::open(&model)?;
             let mut out = io::stdout().lock();
             writeln!(
@@ -122,9 +149,11 @@ fn execute() -> Result<()> {
         }
         Command::Tokenize {
             model,
+            offline,
             prompt,
             chat,
         } => {
+            let model = gguf_path(model, offline)?;
             let tokenizer = bq_tokenizer::Tokenizer::load(&Gguf::open(&model)?)?;
             let ids = if chat {
                 tokenizer.chat(&prompt, "off")?
@@ -141,7 +170,12 @@ fn execute() -> Result<()> {
         #[cfg(target_os = "macos")]
         Command::Doctor => bench::doctor(),
         #[cfg(target_os = "macos")]
-        Command::Bench(args) => bench::run(args),
+        Command::Bench(mut args) => {
+            if let Some(model) = args.model.take() {
+                args.model = Some(gguf_path(model, args.offline)?);
+            }
+            bench::run(args)
+        }
         #[cfg(not(target_os = "macos"))]
         _ => anyhow::bail!("doctor and bench require macOS with a Metal device"),
     }

@@ -42,9 +42,12 @@ impl From<Kernels> for KernelMode {
 
 #[derive(Args)]
 pub struct Run {
-    /// 本地 Qwen4 第一分片或 Inkling-2-Mini UD-IQ1_S GGUF
+    /// Qwen4 或 Inkling 的本地 GGUF 或 owner/repo:量化版本
     #[arg(long)]
     model: PathBuf,
+    /// 只使用本地模型和缓存
+    #[arg(long)]
+    offline: bool,
     /// 可重复传入，依次作为独立请求
     #[arg(long, required_unless_present = "ids_stdin")]
     prompt: Vec<String>,
@@ -127,7 +130,8 @@ pub fn run(args: Run) -> Result<()> {
     let limit = args.max_memory_mib.map(mib).transpose()?;
     ensure!(limit != Some(0), "max-memory-mib must be positive");
     let start = Instant::now();
-    let model = Weights::open(&args.model)?;
+    let model_path = super::gguf_path(args.model, args.offline)?;
+    let model = Weights::open(&model_path)?;
     let tok = Tokenizer::load(model.header())?;
     let inkling = model.header().architecture.as_deref() == Some("inkling2_loop");
     ensure!(
@@ -169,7 +173,7 @@ pub fn run(args: Run) -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
     let path = match args.draft.as_str() {
-        "auto" => DFlash2::discover(&args.model),
+        "auto" => DFlash2::discover(&model_path),
         "off" => None,
         s => Some(PathBuf::from(s)),
     };

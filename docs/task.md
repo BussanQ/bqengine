@@ -2,7 +2,7 @@
 
 更新日期 2026-12-31 · [技术方案与版本计划](./BQEngine-技术方案-v1.0.md) · [运行说明](../README.md)
 
-**V1.0 仅验收底层推理引擎。** 版本计划从 V0.8 直接进入 V1.0。交付范围包括 Rust 推理库和本地 CLI。宿主程序负责界面、网络服务、安装和更新。
+**V1.0 仅验收底层推理引擎。** 版本计划从 V0.8 直接进入 V1.0。交付范围包括 Rust 推理库和本地 CLI。CLI 可通过 `serve` 提供 HTTP 和 SSE。宿主程序负责界面、安装和更新。
 
 **当前为 `1.0.0-dev`。** 已交付[底层引擎开发版](./v1-engine.md)的代码、Rust 示例和本地 CLI。新版 Engine 的 [Qwen4 XL 对照](./qwen4-v1.md)和 [Inkling-2-Mini IQ1_S 对照](./inkling-v1.md)已覆盖单请求和四路并发。性能和质量矩阵仍有未达标和未测场景，尚未发布 V1.0 正式版。
 
@@ -49,11 +49,20 @@
 
 - [x] `bq-core`、`bq-engine`、`bq-scheduler` 提供多轮对话、原始 token、思考预算、同步与异步流、取消、超时、资源回收、统计和缓存清理。模型线程独占执行图。Rust 在处理输入前预留队列与内存额度。
 - [x] `bq-models` 以 Rust 实现架构、批量执行、分页 KV、前缀与 SSD 缓存、PLE 和专家按需读取。保留原有 `bq-metal` 单流路径。详见[代码来源与授权](../crates/bq-models/native/README.md)。
-- [x] `bq-hub` 处理本地文件、分片、草稿查找和按需下载。`bq-tokenizer` 读取多种字节 BPE、Safetensors 快照的分词文件以及 MiniJinja 模板。
+- [x] `bq-hub` 处理本地文件、分片、草稿查找和按需下载。`--model owner/repo:量化版本` 优先使用 BQEngine 和 Hugging Face 缓存，支持 `--offline`。`bq-tokenizer` 读取多种字节 BPE、Safetensors 快照的分词文件以及 MiniJinja 模板。
 - [x] `bq-dflash` 复用候选选择器、树路径和历史复制。`bq-sampling` 将 llguidance 掩码应用到验证树，工具参数再做完整 Schema 校验。
 - [x] `bq-api` 完成 OpenAI Chat Completions、Responses 和 Anthropic Messages 的请求、结果、流式事件和用量适配。宿主负责会话、工具执行与传输。
 - [x] `bq-vision` 处理图片、PDF 文字和页面、视频双帧采样。输入展开与 Qwen、Inkling、Muse、Pixtral 的视觉编码入口衔接。
-- [x] `bqengine models / validate / describe / request` 共用引擎组件。`run --ids-stdin` 保留原有协议。使用示例见[接入指南](./v1-engine.md)。
+- [x] `bqengine models / validate / describe / request / serve` 共用引擎组件。`run --ids-stdin` 保留原有协议。使用示例见[接入指南](./v1-engine.md)。
+
+### HTTP 服务默认配置复核
+
+在本机 M4 Pro 64 GiB 上，省略上下文、内存、并发和 SSD 参数时，Qwen4 XL 与 Inkling-2-Mini IQ1_S 分别报告 1,048,576 和 1,010,000 个 token，临时 SSD 配额均为 32 GiB。两者均通过三种协议的 JSON、SSE、断流取消及四路并发检查。复测可使用 [check_serve.py](../benchmarks/check_serve.py) 的 `--check-lanes` 选项。
+
+- Qwen4 XL 使用相同的四个短提示、省略输出上限时，按最大输出预留 KV 的版本同时活跃 2 路，按需预留后为 4 路。另用四个不同提示各强制输出 544 个 token，均超过 512 个 token 的初始预留并完成。
+- Inkling 指定 `--max-context 512 --ssd-mib 0`，输入占 21 个 token。忽略 EOS 后，省略上限、显式指定 50,000 和 7 分别生成 491、491 和 7 个 token，磁盘缓存用量为 0。
+
+这些检查验证启动时公布的容量与短请求调度，未覆盖填满整个原生窗口的推理。
 
 ### 开发阶段的无模型验证
 

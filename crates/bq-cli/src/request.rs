@@ -12,9 +12,12 @@ use std::{
 
 #[derive(Args)]
 pub struct Source {
-    /// GGUF、第一分片、Safetensors 快照或已组装的本地模型目录
+    /// 本地路径或 Hugging Face 仓库 owner/repo:量化版本，优先使用缓存
     #[arg(long)]
     model: PathBuf,
+    /// 只使用本地模型和缓存，禁止联网下载主模型或草稿
+    #[arg(long, conflicts_with = "download_draft")]
+    offline: bool,
     /// 本地 DFlash2 目录，省略时查找相邻目录和缓存
     #[arg(long,conflicts_with_all=["download_draft","draft_revision"])]
     draft: Option<PathBuf>,
@@ -45,6 +48,7 @@ impl Source {
         let mut c = Config::new(self.model);
         c.context = self.max_context;
         c.files.draft = self.draft;
+        c.files.hub.offline = self.offline;
         c.files.hub.download = self.download_draft;
         c.files.hub.revision = self.draft_revision;
         c.files.projector = self.projector;
@@ -100,12 +104,21 @@ impl Input {
 #[derive(Args)]
 pub struct Run {
     #[command(flatten)]
-    source: Source,
+    engine: EngineArgs,
     #[command(flatten)]
     input: Input,
     /// 只处理输入，打印 token ID 和数量，不创建设备或运行模型
     #[arg(long)]
     tokenize_only: bool,
+    /// 在标准错误输出性能及缓存指标
+    #[arg(long)]
+    stats: bool,
+}
+
+#[derive(Args)]
+pub struct EngineArgs {
+    #[command(flatten)]
+    source: Source,
     /// 同一模型最大并发宽度
     #[arg(long,default_value_t=4,value_parser=clap::value_parser!(u32).range(1..=64))]
     lanes: u32,
@@ -126,9 +139,9 @@ pub struct Run {
     quantize_f16: bool,
     #[arg(long)]
     cache_dir: Option<PathBuf>,
-    /// 未指定 cache-dir 时启用临时 SSD 缓存
-    #[arg(long, default_value_t = 0)]
-    ssd_mib: u64,
+    /// SSD 缓存上限（MiB），默认自动确定，最多 32 GiB，0 禁用
+    #[arg(long)]
+    ssd_mib: Option<u64>,
     #[arg(long, default_value_t = 0)]
     ssd_writes_mib_per_day: u64,
     #[arg(long)]
@@ -149,9 +162,6 @@ pub struct Run {
     max_rgb_mib: u64,
     #[arg(long,default_value_t=100,value_parser=clap::value_parser!(u32).range(50..=100))]
     gpu_share: u32,
-    /// 在标准错误输出性能及缓存指标
-    #[arg(long)]
-    stats: bool,
 }
 
 fn mib(n: u64) -> Result<u64> {
@@ -164,6 +174,52 @@ fn residency(size: Option<u64>) -> Result<Residency> {
         Some(n) => Residency::Stream { bytes: mib(n)? },
     })
 }
+impl EngineArgs {
+    pub fn config(self) -> Result<Config> {
+        let mut config = self.source.config();
+        config.lanes = self.lanes;
+        config.memory_bytes = mib(self.max_memory_mib)?;
+        if let Some(n) = self.ssd_mib {
+            config.disk_bytes = mib(n)?;
+        }
+        config.disk_write_bytes_per_day = mib(self.ssd_writes_mib_per_day)?;
+        config.cache_dir = self.cache_dir;
+        config.ple = residency(self.ple_mib)?;
+        config.experts = residency(self.expert_mib)?;
+        config.sparse_kv_bytes = mib(self.sparse_kv_mib)?;
+        config.expert_file_cache = self.expert_file_cache;
+        config.force_spill = self.force_spill;
+        config.gpu_share = self.gpu_share;
+        config.media.patches = self.max_image_patches;
+        config.media.rgb_bytes = mib(self.max_rgb_mib)?.try_into()?;
+        config.queue.input_bytes = config
+            .queue
+            .input_bytes
+            .max(config.media.rgb_bytes.saturating_add(16 << 20));
+        config.kv = match self.kv_format.as_str() {
+            "bf16" => Kv::Bf16,
+            "nvfp4" => Kv::Nvfp4,
+            "q4" => Kv::Q4,
+            _ => Kv::Int8,
+        };
+        config.activations = match self.activations.as_str() {
+            "off" => Activations::Off,
+            "on" => Activations::On,
+            "every-step" => Activations::EveryStep,
+            _ => Activations::Model,
+        };
+        config.verify = if self.verify_rows == "all" {
+            Verification::All
+        } else {
+            Verification::Auto
+        };
+        config.exact_cached_states = self.exact_cached_states;
+        config.bf16_state = self.bf16_state;
+        config.quantize_f16 = self.quantize_f16;
+        Ok(config)
+    }
+}
+
 fn write(value: Value) -> Result<()> {
     let mut out = io::stdout().lock();
     let data = serde_json::to_vec(&value)?;
@@ -242,44 +298,8 @@ pub fn run(args: Run) -> Result<()> {
     for (i, c) in calls.iter().enumerate() {
         bq_engine::validate_request(&c.request).with_context(|| format!("request {i}"))?;
     }
-    let mut config = args.source.config();
-    config.lanes = args.lanes;
-    config.memory_bytes = mib(args.max_memory_mib)?;
-    config.disk_bytes = mib(args.ssd_mib)?;
-    config.disk_write_bytes_per_day = mib(args.ssd_writes_mib_per_day)?;
-    config.cache_dir = args.cache_dir;
-    config.ple = residency(args.ple_mib)?;
-    config.experts = residency(args.expert_mib)?;
-    config.sparse_kv_bytes = mib(args.sparse_kv_mib)?;
-    config.expert_file_cache = args.expert_file_cache;
-    config.force_spill = args.force_spill;
-    config.gpu_share = args.gpu_share;
-    config.media.patches = args.max_image_patches;
-    config.media.rgb_bytes = mib(args.max_rgb_mib)?.try_into()?;
-    config.queue.input_bytes = config
-        .queue
-        .input_bytes
-        .max(config.media.rgb_bytes.saturating_add(16 << 20));
-    config.kv = match args.kv_format.as_str() {
-        "bf16" => Kv::Bf16,
-        "nvfp4" => Kv::Nvfp4,
-        "q4" => Kv::Q4,
-        _ => Kv::Int8,
-    };
-    config.activations = match args.activations.as_str() {
-        "off" => Activations::Off,
-        "on" => Activations::On,
-        "every-step" => Activations::EveryStep,
-        _ => Activations::Model,
-    };
-    config.verify = if args.verify_rows == "all" {
-        Verification::All
-    } else {
-        Verification::Auto
-    };
-    config.exact_cached_states = args.exact_cached_states;
-    config.bf16_state = args.bf16_state;
-    config.quantize_f16 = args.quantize_f16;
+    let config = args.engine.config()?;
+    let lanes = config.lanes;
     let model = Model::prepare(config)?;
     if args.tokenize_only {
         for (index, c) in calls.iter().enumerate() {
@@ -291,7 +311,7 @@ pub fn run(args: Run) -> Result<()> {
     let engine = model.load()?;
     let stats = args.stats;
     if args.input.batch {
-        let threads = calls.len().min(args.lanes as usize);
+        let threads = calls.len().min(lanes as usize);
         let input = Mutex::new(calls.into_iter().enumerate());
         let errors = Mutex::new(Vec::new());
         std::thread::scope(|scope| {

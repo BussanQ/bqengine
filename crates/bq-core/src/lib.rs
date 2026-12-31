@@ -169,6 +169,7 @@ pub enum ToolChoice {
 #[derive(Debug, Clone)]
 pub struct Request {
     pub input: Input,
+    /// Upper bound including reasoning. By default use the space left after rendering.
     pub max_tokens: u32,
     pub sampling: Sampling,
     pub priority: Priority,
@@ -190,7 +191,7 @@ impl Request {
     pub fn new(input: Input) -> Self {
         Self {
             input,
-            max_tokens: 256,
+            max_tokens: u32::MAX,
             sampling: Sampling::default(),
             priority: Priority::Normal,
             reasoning_effort: None,

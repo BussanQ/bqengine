@@ -174,11 +174,10 @@ impl Ple {
             .ok_or_else(|| anyhow::anyhow!("PLE table size overflow"))?;
         let capacity = if capacity == 0 {
             let spare = gpu.memory.budget.saturating_sub(gpu.memory.used.get());
-            if size + ((2usize) << 30) < spare && size <= gpu.max_buffer() {
-                size
-            } else {
-                32 << 20
-            }
+            // At most one packed row per head for a 128K prompt. Leave
+            // headroom for staging, lane state and the attention workspace.
+            let target = (128 * 1024 * HEADS * stride).min(size);
+            target.min(spare.saturating_sub(2 << 30).max(32 << 20))
         } else {
             usize::try_from(capacity)?
         };

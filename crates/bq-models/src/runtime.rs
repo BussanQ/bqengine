@@ -66,6 +66,13 @@ struct Core {
 }
 
 pub fn open(options: &Options) -> Result<Runtime> {
+    let mut resolved = options.clone();
+    resolved.disk = disk::quota(options);
+    ensure!(
+        !options.spill || resolved.disk > 0,
+        "no SSD space for forced KV spill"
+    );
+    let options = &resolved;
     ensure!(
         (1..=MAX_LANES as u32).contains(&options.lanes)
             && options.activations <= 3
@@ -117,6 +124,7 @@ pub fn open(options: &Options) -> Result<Runtime> {
         lanes: options.lanes,
         context,
         budget: limit as u64,
+        disk_limit: options.disk,
         ..Default::default()
     };
     let has_vision = device.vision.is_some();
@@ -363,10 +371,10 @@ impl Core {
         }
         let g = self.device.as_ref().unwrap().geom;
         let sizes = capacity::Footprint::new(g, self.spill);
-        let need = |r: &Request| sizes.pages(r.input + r.job.max_tokens as usize);
+        let need = |r: &Request, pos| sizes.admission(r.input, pos, r.job.max_tokens);
         let mut room = self.room;
         for l in &self.active {
-            if !room.reserve(need(&l.req)) {
+            if !room.reserve(need(&l.req, l.pos)) {
                 return Ok(());
             }
         }
@@ -378,7 +386,7 @@ impl Core {
             else {
                 break;
             };
-            if !room.reserve(need(&self.pending[at])) && !self.active.is_empty() {
+            if !room.reserve(need(&self.pending[at], 0)) && !self.active.is_empty() {
                 break;
             }
             let req = self.pending.remove(at).unwrap();
@@ -444,6 +452,30 @@ impl Core {
             self.active.push(lane);
         }
         Ok(())
+    }
+
+    // Protect the remainder of every admitted prompt. A growing decoder
+    // can use spare pages, but cannot consume another prompt's reservation.
+    // Older lanes have first access when only one more page fits.
+    fn runnable(&self) -> [bool; MAX_LANES] {
+        let mut ready = [false; MAX_LANES];
+        let mut room = self.room;
+        let sizes = capacity::Footprint::new(self.device.as_ref().unwrap().geom, self.spill);
+        for lane in &self.active {
+            if !room.reserve(sizes.pages(lane.pos.max(lane.req.input))) {
+                // A single request is already checked against the model plan.
+                // Its physical allocations are checked by reserve().
+                room = capacity::Room { memory: 0, disk: 0 };
+                break;
+            }
+        }
+        for (i, lane) in self.active.iter().enumerate() {
+            ready[i] = lane.ready()
+                && (self.active.len() == 1
+                    || !lane.decoding()
+                    || room.reserve(sizes.growth(lane.pos, lane.remaining())));
+        }
+        ready
     }
 
     fn reserve(&mut self, i: usize, n: usize) -> Result<bool> {
@@ -842,11 +874,23 @@ impl Core {
                 * 1e3);
         }
         let now = Instant::now();
+        let runnable = self.runnable();
+        if !runnable.contains(&true) && self.active.iter().all(Lane::ready) {
+            // Every decoder is at the physical context limit. Release one
+            // lane with a length finish rather than deadlocking the batch.
+            let lane = self
+                .active
+                .iter_mut()
+                .max_by_key(|l| l.job().priority)
+                .unwrap();
+            lane.finished = Some(1);
+            return Ok(0.);
+        }
         let ready = self
             .active
             .iter()
             .enumerate()
-            .filter(|(_, l)| l.ready())
+            .filter(|(id, _)| runnable[*id])
             .map(|(id, l)| Ready {
                 id,
                 priority: l.job().priority,

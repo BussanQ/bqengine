@@ -1,4 +1,6 @@
 //! Values owned by the model worker and the Rust request frontend.
+pub const AUTO_DISK_BYTES: u64 = u64::MAX;
+
 #[derive(Debug, Clone)]
 pub struct Options {
     pub root: String,
@@ -151,6 +153,7 @@ pub struct Counters {
     pub budget: u64,
     pub cache: u64,
     pub disk: u64,
+    pub disk_limit: u64,
     pub prefill: u64,
     pub decode: u64,
     pub width: u32,

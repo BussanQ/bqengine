@@ -1,42 +1,11 @@
-//! Offline-first DFlash2 resolution. Downloads use a fixed repository per
-//! architecture, immutable revision URLs, bounded streaming and atomic publication.
-use crate::{regular, safetensors_header, sorted_files};
+//! Offline-first DFlash2 resolution for each supported model family.
+use crate::{hub::*, regular, safetensors_header, sorted_files};
 use anyhow::{bail, ensure, Context, Result};
 use bq_core::Family;
-use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::{
-    env,
     fs::{self, File},
-    io::{Read, Write},
     path::{Path, PathBuf},
-    time::Duration,
 };
-
-#[derive(Debug, Clone, Default)]
-pub struct Hub {
-    /// BQEngine's private cache. Also searches the standard HF cache read-only.
-    pub home: Option<PathBuf>,
-    /// Network access is disabled unless the host explicitly enables it.
-    pub download: bool,
-    /// Hugging Face commit hash, not a moving branch.
-    pub revision: Option<String>,
-}
-
-pub(crate) fn home() -> Result<PathBuf> {
-    Ok(if let Some(path) = env::var_os("BQENGINE_HOME") {
-        path.into()
-    } else {
-        PathBuf::from(env::var_os("HOME").context("set BQENGINE_HOME")?).join(".cache/bqengine")
-    })
-}
-
-fn hex(s: &str, len: usize) -> bool {
-    s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-fn repo_dir(repo: &str) -> String {
-    format!("models--{}", repo.replace('/', "--"))
-}
 
 pub(crate) fn payload(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut out = vec![];
@@ -103,21 +72,12 @@ impl Hub {
         if let Some(rev) = &self.revision {
             ensure!(hex(rev, 40), "expected a full draft commit hash");
         }
-        let base = match &self.home {
-            Some(p) => p.to_owned(),
-            None => home()?,
-        }
-        .join("drafts");
+        let base = self.root()?.join("drafts");
         let mut candidates = vec![];
         if self.revision.is_none() {
             candidates.extend(near.iter().map(|p| p.join("draft")));
         }
-        let hf = env::var_os("HF_HUB_CACHE")
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("HF_HOME").map(|d| PathBuf::from(d).join("hub")))
-            .or_else(|| {
-                env::var_os("HOME").map(|d| PathBuf::from(d).join(".cache/huggingface/hub"))
-            });
+        let hf = hf_cache();
         let repo = family.draft();
         let mut repos = vec![repo];
         if family == Family::Qwen4 && self.revision.is_none() {
@@ -125,25 +85,26 @@ impl Hub {
         }
         for id in repos {
             for root in std::iter::once(&base).chain(hf.iter()) {
-                let dir = root.join(repo_dir(id));
-                let snapshots = dir.join("snapshots");
-                if let Some(rev) = &self.revision {
-                    candidates.push(snapshots.join(rev));
-                    continue;
-                }
-                if let Ok(rev) = fs::read_to_string(dir.join("refs/main")) {
-                    if hex(rev.trim(), 40) {
-                        candidates.push(snapshots.join(rev.trim()));
-                    }
-                }
-                if let Ok(items) = fs::read_dir(&snapshots) {
-                    let mut paths = items
+                candidates.extend(snapshots(
+                    &root.join(repo_dir(id)),
+                    self.revision.as_deref(),
+                ));
+            }
+        }
+        // Splash local installs can link to a compatible draft outside HF.
+        // Only read the two data formats checked by validate, never run code.
+        #[cfg(target_os = "macos")]
+        if self.revision.is_none() && self.home.is_none() {
+            if let Some(home) = std::env::var_os("HOME") {
+                let root =
+                    PathBuf::from(home).join("Library/Application Support/Splash/models/.resolved");
+                if let Ok(entries) = fs::read_dir(root) {
+                    let mut dirs = entries
                         .filter_map(Result::ok)
-                        .filter(|v| hex(&v.file_name().to_string_lossy(), 40))
-                        .map(|d| d.path())
+                        .map(|e| e.path().join("draft"))
                         .collect::<Vec<_>>();
-                    paths.sort();
-                    candidates.extend(paths);
+                    dirs.sort();
+                    candidates.extend(dirs);
                 }
             }
         }
@@ -154,36 +115,18 @@ impl Hub {
                 Err(e) => rejected.push(format!("{} ({e:#})", dir.display())),
             }
         }
-        if !self.download {
+        if !self.download || self.is_offline() {
             let extra = if rejected.is_empty() {
                 String::new()
             } else {
                 format!(", rejected {}", rejected.join(", "))
             };
-            bail!(
-                "no compatible {repo} cached{extra}. Supply a local draft or enable draft download"
-            );
+            bail!("no compatible {repo} cached{extra}. supply a local --draft or enable downloads");
         }
         let path = download(&base, repo, self.revision.as_deref(), &check)?;
         validate(&path)?;
         Ok(path)
     }
-}
-
-#[derive(Deserialize)]
-struct Manifest {
-    sha: String,
-    siblings: Vec<Item>,
-}
-#[derive(Deserialize)]
-struct Item {
-    rfilename: String,
-    size: u64,
-    lfs: Option<Lfs>,
-}
-#[derive(Deserialize)]
-struct Lfs {
-    sha256: String,
 }
 
 impl Manifest {
@@ -233,58 +176,13 @@ impl Manifest {
     }
 }
 
-fn transfer(mut src: impl Read, item: &Item, file: &mut File) -> Result<()> {
-    let mut hash = Sha256::new();
-    let mut bytes = 0;
-    let mut buf = vec![0; 256 * 1024];
-    loop {
-        let n = src.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        bytes += n as u64;
-        ensure!(bytes <= item.size, "oversized draft file");
-        hash.update(&buf[..n]);
-        file.write_all(&buf[..n])?;
-    }
-    ensure!(bytes == item.size, "incomplete draft file");
-    if let Some(lfs) = &item.lfs {
-        ensure!(
-            format!("{:x}", hash.finalize()).eq_ignore_ascii_case(&lfs.sha256),
-            "draft digest mismatch"
-        );
-    }
-    file.sync_all()?;
-    Ok(())
-}
-
 fn download(
     cache: &Path,
     repo: &str,
     revision: Option<&str>,
     check: &impl Fn(&Path) -> Result<()>,
 ) -> Result<PathBuf> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .https_only(true)
-        .timeout_connect(Some(Duration::from_secs(20)))
-        .timeout_global(Some(Duration::from_secs(3600)))
-        .build()
-        .into();
-    let url = format!(
-        "https://huggingface.co/api/models/{repo}/revision/{}?blobs=true",
-        revision.unwrap_or("main")
-    );
-    let info: Manifest = agent
-        .get(&url)
-        .call()?
-        .body_mut()
-        .with_config()
-        .limit(4 << 20)
-        .read_json()?;
-    ensure!(
-        revision.is_none_or(|r| r.eq_ignore_ascii_case(&info.sha)),
-        "hub returned a different revision"
-    );
+    let (agent, info) = manifest(repo, revision)?;
     let plan = info.select()?;
     let base = cache.join(repo_dir(repo));
     let dir = base.join("snapshots");
@@ -295,14 +193,7 @@ fn download(
         .tempdir_in(&dir)?;
     for item in plan {
         let path = stage.path().join(&item.rfilename);
-        let url = format!(
-            "https://huggingface.co/{repo}/resolve/{}/{}",
-            info.sha, item.rfilename
-        );
-        let mut response = agent.get(&url).call()?;
-        let mut file = File::create_new(&path)?;
-        transfer(response.body_mut().as_reader(), item, &mut file)
-            .with_context(|| format!("downloading {}", item.rfilename))?;
+        fetch(&agent, repo, &info.sha, item, &mut File::create_new(&path)?)?;
         if item.rfilename == "config.json" {
             check(&path)?;
         } else if item.rfilename.ends_with(".safetensors") {
@@ -316,11 +207,7 @@ fn download(
         Err(e) => return Err(e.into()),
     }
     if revision.is_none() {
-        let refs = base.join("refs");
-        fs::create_dir_all(&refs)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(&refs)?;
-        tmp.write_all(info.sha.as_bytes())?;
-        tmp.persist(refs.join("main"))?;
+        publish_ref(&base, &info.sha)?;
     }
     Ok(final_dir)
 }
@@ -328,6 +215,7 @@ fn download(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
     #[test]
     fn bounded_verified_transfer() {
         let body = b"fixture";

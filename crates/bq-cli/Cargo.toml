@@ -15,10 +15,14 @@ bq-ops.workspace = true
 bq-tensor.workspace = true
 bq-tokenizer.workspace = true
 bq-cache.workspace = true
-clap.workspace = true
+clap = { workspace = true, features = ["env"] }
 bq-engine.workspace = true
 bq-api.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 bq-metal.workspace = true
+async-stream = "0.3"
+subtle = "2"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "time"] }

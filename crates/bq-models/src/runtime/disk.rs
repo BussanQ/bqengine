@@ -68,6 +68,25 @@ fn local_volume(file: &File) -> Option<(u64, u64)> {
     ))
 }
 
+fn automatic_quota(total: u64, available: u64) -> u64 {
+    (disk_limit(u64::MAX, 0, 0, total, available) / 4).min(32 << 30)
+}
+
+pub(super) fn quota(o: &Options) -> u64 {
+    if o.disk != crate::AUTO_DISK_BYTES {
+        return o.disk;
+    }
+    let dir = if o.cache_dir.is_empty() {
+        std::env::temp_dir()
+    } else {
+        PathBuf::from(&o.cache_dir)
+    };
+    File::open(dir)
+        .ok()
+        .and_then(|dir| local_volume(&dir))
+        .map_or(0, |(total, available)| automatic_quota(total, available))
+}
+
 fn wall_day() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -631,6 +650,10 @@ mod tests {
     #[test]
     fn volume_reserves_real_and_pending_bytes() {
         const G: u64 = 1 << 30;
+        assert_eq!(automatic_quota(100 * G, 13 * G), 2 * G);
+        assert_eq!(automatic_quota(500 * G, 42 * G), 8 * G);
+        assert_eq!(automatic_quota(500 * G, 150 * G), 32 * G);
+        assert_eq!(automatic_quota(500 * G, G), 0);
         assert_eq!(disk_limit(40 * G, 5 * G, 2 * G, 100 * G, 12 * G), 10 * G);
         assert_eq!(disk_limit(40 * G, 5 * G, 2 * G, 500 * G, 12 * G), 5 * G);
         assert_eq!(disk_limit(G, 5 * G, 0, 500 * G, 30 * G), G);

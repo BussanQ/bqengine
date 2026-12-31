@@ -91,11 +91,11 @@ fn common(a: &Request, b: &Request) -> usize {
 
 /// A prompt's generation marker can change between turns. Capture the
 /// last strict page before it and the shared system prefix. Long prompts
-/// also checkpoint every two draft windows, away from either endpoint.
+/// also checkpoint every 8K tokens, away from either endpoint.
 pub(super) fn boundaries(r: &Request, restored: usize) -> VecDeque<usize> {
     let end = mark(r);
     let head = (r.job.head as usize) / PAGE * PAGE;
-    let interval = 2 * WINDOW;
+    let interval = 8192;
     let first = (restored + CHUNK).next_multiple_of(interval);
     let mut points = (first..=end.saturating_sub(CHUNK))
         .step_by(interval)
@@ -401,6 +401,14 @@ mod tests {
             1024,
         )
         .unwrap()
+    }
+    #[test]
+    fn default_history_spacing_and_last_prompt_mark() {
+        let mut r = prompt();
+        r.input = 20001;
+        r.job.prompt.resize(r.input, 1);
+        assert_eq!(boundaries(&r, 0), [8192, 16384, 20000]);
+        assert_eq!(boundaries(&r, 8192), [16384, 20000]);
     }
     #[test]
     fn shared_prompt_stops_before_tail_salt_or_media_change() {

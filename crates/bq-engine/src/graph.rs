@@ -238,6 +238,7 @@ impl Backend<Pending> for Graph {
             expert_reads: s.expert_reads,
             cache_bytes: s.cache,
             cache_disk_bytes: s.disk,
+            cache_disk_limit: s.disk_limit,
             memory_pressure: s.pressure,
             prefill_batches: s.prefill,
             decode_batches: s.decode,
