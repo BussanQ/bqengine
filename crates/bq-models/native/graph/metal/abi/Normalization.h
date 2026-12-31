@@ -1,11 +1,7 @@
 #pragma once
 
 // Parameter layouts of the norms, shared by their kernels and host dispatch.
-#ifdef __METAL_VERSION__
 #include <metal_stdlib>
-#else
-#include <stdint.h>
-#endif
 
 // epsilon is added to the fp32 variance.
 struct LayerNormParams {

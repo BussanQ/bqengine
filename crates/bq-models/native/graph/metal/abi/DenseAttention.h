@@ -1,10 +1,6 @@
 #pragma once
 
-#ifdef __METAL_VERSION__
 #include <metal_stdlib>
-#else
-#include <stdint.h>
-#endif
 
 // A threadgroup's query rows of one head, and the keys of one tile.
 #define SPLASH_DENSE_ATTENTION_ROWS 32u

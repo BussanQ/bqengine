@@ -1,11 +1,7 @@
 #pragma once
 
 // Parameter layouts shared by host dispatch code and Metal kernels.
-#ifdef __METAL_VERSION__
 #include <metal_stdlib>
-#else
-#include <stdint.h>
-#endif
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
 #include "metal/abi/ShortConvolution.h"

@@ -45,11 +45,16 @@ impl Gguf<Mmap> {
     /// Only use immutable, fully downloaded model files. Do not truncate or
     /// modify a file while it is mapped.
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_shard(path).map(|(map, _)| map)
+    }
+
+    fn open_shard(path: &Path) -> Result<(Self, File)> {
         let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         ensure!(file.metadata()?.is_file(), "expected a regular GGUF file");
         // SAFETY: the model is opened read-only and must remain immutable as documented above.
         let map = unsafe { Mmap::map(&file) }.context("mapping GGUF weights")?;
-        Self::parse(map).with_context(|| format!("parsing {}", path.display()))
+        let map = Self::parse(map).with_context(|| format!("parsing {}", path.display()))?;
+        Ok((map, file))
     }
 }
 

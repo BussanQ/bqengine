@@ -2,11 +2,7 @@
 
 // Parameters of the message gate kernels: with g = down(norm(x), norm(m)), a row becomes
 // (1 - tanh(forget g)) x + tanh(gain g) m, then takes a weighted RMS norm.
-#ifdef __METAL_VERSION__
 #include <metal_stdlib>
-#else
-#include <stdint.h>
-#endif
 
 #define MESSAGE_GATE_MAXIMUM_GATES 3u
 #define MESSAGE_GATE_MESSAGES 4u

@@ -1,13 +1,8 @@
 #pragma once
 
 // Value tables for decoding the GGUF formats.
-#ifdef __METAL_VERSION__
 #include <metal_stdlib>
 #define QUANT_CONSTANT constant constexpr
-#else
-#include <stdint.h>
-#define QUANT_CONSTANT inline constexpr
-#endif
 
 // IQ4_NL and IQ4_XS values by 4-bit index; the IQ3_S grid by 9-bit index, byte i the magnitude of element i of 4.
 // From llama.cpp (kvalues_iq4nl, iq3s_grid), whose MIT notice is in THIRD_PARTY_NOTICES.

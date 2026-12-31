@@ -1,11 +1,7 @@
 #pragma once
 
 // Parameter layouts shared by host dispatch code and Metal kernels.
-#ifdef __METAL_VERSION__
 #include <metal_stdlib>
-#else
-#include <stdint.h>
-#endif
 
 #include "metal/abi/ExecutionGeometry.h"
 
@@ -56,11 +52,7 @@ struct GDNBlockSolution {
   // [C | Y], a row a residual's token. Each column is scaled by a power of two to the top of half's range and held as
   // two half parts; `inverse` undoes the scales.
   float inverse[2 * SPLASH_GDN_BLOCK_ROWS];
-#ifdef __METAL_VERSION__
   half parts[2][SPLASH_GDN_BLOCK_ROWS][2 * SPLASH_GDN_BLOCK_ROWS];
-#else
-  uint16_t parts[2][SPLASH_GDN_BLOCK_ROWS][2 * SPLASH_GDN_BLOCK_ROWS];
-#endif
 };
 
 static_assert(sizeof(GDNBlockSolution) == 144 + 128 + 2048,

@@ -1,11 +1,7 @@
 #pragma once
 
 // Parameters of the kernels that mix a row's residual streams by learned constants (ops/StreamMix.hpp).
-#ifdef __METAL_VERSION__
 #include <metal_stdlib>
-#else
-#include <stdint.h>
-#endif
 
 #define STREAM_MIX_MAXIMUM_STREAMS 4u
 // The most outputs a pass writes into the streams, and the most rows it reads from them.

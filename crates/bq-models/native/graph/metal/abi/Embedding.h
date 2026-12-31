@@ -2,11 +2,7 @@
 
 // Parameter layouts shared by host dispatch code and Metal kernels.
 #include "metal/abi/ExecutionGeometry.h"
-#ifdef __METAL_VERSION__
 #include <metal_stdlib>
-#else
-#include <stdint.h>
-#endif
 
 struct DraftMaskRowsParams {
   uint32_t width;

@@ -1,12 +1,12 @@
 # BQEngine 1.0 开发版接入指南
 
-开发版交付 Rust 推理库和本地 CLI。宿主提供会话历史、身份隔离、媒体字节和工具实现，负责网络传输。BQEngine 不监听端口。
+开发版交付 Rust 推理库和本地 CLI。[Rust 迁移与同机对照](rust-port-v1.md)记录计算图移植范围、正确性检查和推理指标。宿主提供会话历史、身份隔离、媒体字节和工具实现，负责网络传输。BQEngine 不监听端口。
 
 **验证范围**　已检查构建、接口、调度、模型元数据与媒体处理，并用本机 [Qwen4-35B-A3B XL](qwen4-v1.md) 和 [Inkling-2-Mini IQ1_S](inkling-v1.md) 分别搭配对应的 DFlash2 完成单请求和四路并发对照。文中模型能力表示已编译的实现范围。其他权重、视觉输出、速度和质量的验收进度见[任务清单](task.md)。
 
 ## 构建与离线检查
 
-扩展计算图要求 Apple Silicon、Apple GPU 家族 9 或以上、macOS 26.4 或以上、支持 C++20 的 Xcode 命令行工具和稳定版 Rust。当前开发机为 M4 Pro。本项目将 Metal 4 着色器源码嵌入库，系统 Metal 在创建设备后编译。首次冷启动包括编译与执行图预热。无需安装独立的 Metal 命令行编译器。
+扩展计算图要求 Apple Silicon、Apple GPU 家族 9 或以上、macOS 26.4 或以上、Xcode 命令行工具和稳定版 Rust。当前开发机为 M4 Pro。本项目将 Metal 4 着色器源码嵌入库，系统 Metal 在创建设备后编译。首次冷启动包括编译与执行图预热。无需安装独立的 Metal 命令行编译器。
 
 在仓库根目录执行下列命令。首次构建会获取 Cargo 依赖。依赖已缓存时可加 `--offline`。
 
@@ -147,25 +147,21 @@ fn answer(model: &str, draft: &str) -> Result<Response> {
 
 `--max-memory-mib` 设置设备安全预算以内的上限。PLE 和专家缓存用 `--ple-mib`、`--expert-mib` 配置，省略时自动选择。默认 KV 是 INT8，还可选 BF16，Qwen4 可用 NVFP4，Muse 可用分组 Q4。草稿验证行数可选 `auto` 或 `all`。
 
-默认不写持久缓存。正数 `--ssd-mib` 启用 SSD 层，指定 `--cache-dir` 后跨进程持久化。引擎使用该目录下的 `bq-v1/`，私有密钥为 `slots.key`。模型文件身份、量化、上下文和适配器影响缓存命名空间。共享实例的宿主应为每个租户设置独立的 `cache_salt`。缓存写入受配额、卷空间和可选的每日写入预算约束。用量统计中的 Metal 缓冲区字节不等于进程总内存。
+默认不写持久化的提示与回答缓存。正数 `--ssd-mib` 启用 SSD 层，指定 `--cache-dir` 后跨进程持久化。引擎使用该目录下的 `bq-v1/`，私有密钥为 `slots.key`。模型文件身份、量化、上下文和适配器影响缓存命名空间。共享实例的宿主应为每个租户设置独立的 `cache_salt`。缓存写入受配额、卷空间和可选的每日写入预算约束。本地卷预留容量的 5%，最多预留 10 GiB。用量统计中的 Metal 缓冲区字节不等于进程总内存。
 
+扩展计算图的 Rust 实现使用 `.bqkv2` 加密缓存。已有的旧版槽文件保留在磁盘上，首次运行 Rust 版时需要重新计算前缀。直接 GGUF 单流路径的缓存格式保持不变。
+
+`--verify-rows auto` 会测量不同批宽和行数的开销，并在 macOS 用户缓存目录的 `bqengine-timing` 下保存行数与耗时。启动时会复核这些值，遇到异常计时会补测。记录中不含请求文本、token 或模型权重。单路贪心解码在预计速度接近时优先用满 8 行。动态选行会影响数值计算顺序，同一个种子也可能产生不同结果。复核确认序列时可先使用 `--verify-rows all`。
 
 ## 复核无模型路径
 
-以下命令可按改动选择执行。最后一项只编译和调用调度器，使用人工设定的工作量，未创建设备或加载权重。
+按改动选用下列模块测试。调度和权重布局测试在 CPU 上运行。最后两项需要 Metal 4 设备，其中 `encode_model_kernels` 使用占位缓冲区编码各架构的计算命令，不提交推理。
 
 ```sh
 cargo test --locked -p bq-engine --lib fixtures
-cargo test --locked -p bq-api --lib
-cargo test --locked -p bq-scheduler --lib
-cargo test --locked -p bq-sampling --lib
-cargo test --locked -p bq-vision --lib
-cargo test --locked -p bq-graph-sys --lib embedded_metal_compiles_without_weights
-
-mkdir -p target
-GRAPH=crates/bq-models/native/graph
-xcrun clang++ -std=c++20 -mmacosx-version-min=26.4 -I"$GRAPH" \
-  crates/bq-models/tests/scheduler.cpp "$GRAPH/engine/Scheduler.cpp" \
-  -o target/bq-check-scheduler
-target/bq-check-scheduler
+cargo test --locked -p bq-models --lib runtime::scheduler
+cargo test --locked -p bq-models --lib weights::source::tests
+cargo test --locked -p bq-vision --lib -- pdfkit avfoundation
+cargo test --locked -p bq-models --lib embedded_metal_compiles_without_weights
+cargo test --locked --release -p bq-models --lib encode_model_kernels -- --ignored
 ```

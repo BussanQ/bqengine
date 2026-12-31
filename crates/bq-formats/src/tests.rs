@@ -82,6 +82,46 @@ fn rejects_invalid_or_ambiguous_directories() {
 }
 
 #[test]
+fn raw_tensor_span_stops_at_the_next_physical_tensor() -> Result<()> {
+    // The extended graph can interpret formats not supported by Matrix.
+    // The GGUF directory need not list them in file order.
+    let data = fixture(
+        &[("last", &[16], 0, 256), ("packed", &[256, 1], 999, 64)],
+        320,
+    );
+    let path = std::env::temp_dir().join(format!("bq-span-{}.gguf", std::process::id()));
+    let mut file = std::fs::File::create_new(&path)?;
+    std::io::Write::write_all(&mut file, &data)?;
+    drop(file);
+    let weights = Weights::open(&path)?;
+    let (tensor, span) = weights.tensor_span("packed")?;
+    assert_eq!(tensor.ggml_type, 999);
+    assert_eq!(span, &data[data.len() - 256..data.len() - 64]);
+    let (mut reader, offset) = weights.tensor_file("packed")?;
+    std::io::Seek::seek(&mut reader, std::io::SeekFrom::Start(offset))?;
+    let mut direct = [0; 192];
+    std::io::Read::read_exact(&mut reader, &mut direct)?;
+    assert_eq!(direct, span);
+    drop(reader);
+    let last = weights.tensor_span("last")?.1;
+    assert_eq!(last, &data[data.len() - 64..]);
+    assert!(weights.tensor_view_pages("packed", last, 64).is_err());
+    assert!(weights.tensor_view_pages("packed", &data, 64).is_err());
+    assert!(weights.tensor_view_pages("packed", &span[..0], 64).is_err());
+    assert!(weights.tensor_view_pages("packed", span, 4096)?.is_none());
+    let view = weights
+        .tensor_view_pages("packed", &span[80..144], 64)?
+        .unwrap();
+    assert_eq!(view.tensor_offset(), 16);
+    assert_eq!(view.bytes(), &span[64..192]);
+    assert!(weights.tensor_span("missing").is_err());
+    drop(view);
+    drop(weights);
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
+#[test]
 fn mapped_pages_keep_an_unaligned_tensor_alive_and_never_extend_the_file() -> Result<()> {
     let bytes = fixture(&[("w", &[256, 2, 3], 12, 64)], 64 + 864 + 16384);
     let path = std::env::temp_dir().join(format!("bq-pages-{}.gguf", std::process::id()));

@@ -1,11 +1,7 @@
 #pragma once
 
 // Parameters of the hyper-connection kernels, over `streams` parallel streams of `hidden` values per row.
-#ifdef __METAL_VERSION__
 #include <metal_stdlib>
-#else
-#include <stdint.h>
-#endif
 
 // The threads of a row's threadgroup, and of the mix norm's of a chunk's row.
 #define HYPER_CONNECTION_ROW_THREADS 256u
@@ -14,13 +10,6 @@
 #define HYPER_CONNECTION_MAXIMUM_STREAMS 4u
 // The widths, in values per stream, that the mix norm's kernels are compiled for.
 #define HYPER_CONNECTION_NORM_WIDTHS(X) X(2048) X(2560)
-#ifndef __METAL_VERSION__
-inline constexpr bool hyper_connection_norm_compiled(uint32_t hidden) {
-#define HYPER_CONNECTION_NORM_WIDTH_MATCHES(width) hidden == width ||
-  return HYPER_CONNECTION_NORM_WIDTHS(HYPER_CONNECTION_NORM_WIDTH_MATCHES) false;
-#undef HYPER_CONNECTION_NORM_WIDTH_MATCHES
-}
-#endif
 // The most rows of a mix, and of a threadgroup, that the per-stream norm kernels take. An injecting mix also binds
 // fp32 [rows][streams][streams] partials and a uint32 counter per group of rows, zero before and after.
 #define HYPER_CONNECTION_NORM_STREAM_ROWS 64u

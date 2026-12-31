@@ -3,11 +3,7 @@
 // Learned queries attend over a row's states, its block stack and current rows, each
 // RMS-normalized; an output is the softmax-weighted sum of the normalized states.
 #include "metal/abi/ShortConvolution.h"
-#ifdef __METAL_VERSION__
 #include <metal_stdlib>
-#else
-#include <stdint.h>
-#endif
 
 #define BLOCK_RESIDUAL_MIX_THREADS 576u
 #define BLOCK_RESIDUAL_MIX_MAXIMUM_HIDDEN 2304u

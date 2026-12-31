@@ -3,11 +3,7 @@
 // Parameter layouts shared by the host and the Metal kernels.
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/VerifyTree.h"
-#ifdef __METAL_VERSION__
 #include <metal_stdlib>
-#else
-#include <stdint.h>
-#endif
 
 // The next position's noise less this one's. A sampled lane takes token x of largest p(x) / E(x), E independent standard
 // exponentials hashed from the position's noise and x, whatever its draft proposed from the same noise.

@@ -1,36 +1,16 @@
 use super::*;
 use std::io::Write;
 
-#[cxx::bridge(namespace = "bq::vision")]
-mod ffi {
-    struct Page {
-        width: u32,
-        height: u32,
-        text: String,
-        rgba: Vec<u8>,
-    }
-    struct Track {
-        frames: u64,
-        fps: f64,
-    }
-    extern "Rust" {
-        type Sink;
-        fn bitmap(bytes: usize) -> Vec<u8>;
-        fn push(self: &mut Sink, w: u32, h: u32, bytes: &[u8]) -> Result<()>;
-    }
-    unsafe extern "C++" {
-        include!("bq-vision/native/Decode.hpp");
-        type Pdf;
-        fn pdf(data: &[u8]) -> Result<UniquePtr<Pdf>>;
-        fn pages(self: &Pdf) -> usize;
-        fn page(self: &Pdf, index: usize) -> Result<Page>;
-        fn probe(path: &str) -> Result<Track>;
-        fn frames(path: &str, positions: &[u64], sink: &mut Sink) -> Result<()>;
-    }
-}
+use objc2::{exception, rc::autoreleasepool};
+use std::panic::AssertUnwindSafe;
+mod document;
+mod movie;
 
-fn bitmap(bytes: usize) -> Vec<u8> {
-    vec![255; bytes]
+// Catch Objective-C exceptions inside the adapter, before returning to the
+// request worker. Keep the pool local to a page or compressed video sample.
+fn apple<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    exception::catch(AssertUnwindSafe(|| autoreleasepool(|_| f())))
+        .map_err(|_| anyhow::anyhow!("Apple media framework could not read this file"))?
 }
 
 pub(super) fn pdf(
@@ -42,18 +22,15 @@ pub(super) fn pdf(
         data.starts_with(b"%PDF-") && data.len() <= 64 << 20,
         "invalid PDF payload"
     );
-    let doc = ffi::pdf(data)?;
-    let n = doc.pages();
+    let (doc, n) = apple(|| document::open(data))?;
     ensure!(n <= max, "PDF exceeds the request page limit");
     let mut count = 0;
     for i in 0..n {
-        let p = doc.page(i)?;
-        count += p.text.chars().count();
+        let (text, image) = apple(|| document::render(&doc, i))?;
+        count += text.chars().count();
         ensure!(count <= 1_000_000, "PDF text exceeds limit");
-        let image = RgbaImage::from_raw(p.width, p.height, p.rgba)
-            .context("wrong PDF bitmap dimensions")?;
         send(
-            format!("PDF page {}\n{}\n", i + 1, p.text.trim()),
+            format!("PDF page {}\n{}\n", i + 1, text.trim()),
             DynamicImage::ImageRgba8(image),
         )?;
     }
@@ -110,7 +87,7 @@ pub(super) fn video(
     file.write_all(data)?;
     file.flush()?;
     let path = file.path().to_str().context("invalid temporary path")?;
-    let track = ffi::probe(path)?;
+    let track = apple(|| movie::Track::open(path))?;
     let indices = grid::samples(track.frames, track.fps, max_frames)?;
     let mut sink = Sink {
         pairs: Vec::new(),
@@ -119,7 +96,7 @@ pub(super) fn video(
         cells: (cap / 16).min(256),
         limit,
     };
-    ffi::frames(path, &indices, &mut sink)?;
+    apple(|| track.decode(&indices, &mut sink))?;
     ensure!(
         sink.pairs.len() * 2 == indices.len(),
         "video ended prematurely"

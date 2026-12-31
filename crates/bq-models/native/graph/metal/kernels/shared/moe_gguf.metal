@@ -1,4 +1,16 @@
 // GGUF MoE expert passes on the staged tile and the matrix tile (ops::selectMoe picks).
+
+// The host chooses a tile family and one routing layout. Compiling all
+// template instances together is useful for the ABI test only.
+#ifndef BQ_MOE_TARGET
+#define BQ_PAIRS 1
+#define BQ_QUADS 1
+#define BQ_SINGLE 1
+#define BQ_DOUBLE 1
+#define BQ_SOFTCAP 1
+#define BQ_RELU 1
+#endif
+#define BQ_NONE (BQ_SOFTCAP || BQ_RELU)
 #pragma clang fp reassociate(off)
 #include "metal/kernels/common/clamped_square.h"
 #include "metal/kernels/common/moe_formats.h"
@@ -45,14 +57,22 @@ using MoeExpertGgufKernel = void(device bfloat *, device const MoeTileDescriptor
                                  device uchar *, device uchar *, device bfloat *, device const uint *,
                                  device const float *, constant MoeGgufExpertParams &, constant ulong *, uint2, uint,
                                  uint);
+#if BQ_PAIRS && BQ_SINGLE
 template [[host_name("moe_expert_gguf_m8_down")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<8, 1>;
 template [[host_name("moe_expert_gguf_m32_down")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<32, 1>;
+#endif
+#if BQ_PAIRS && BQ_DOUBLE
 template [[host_name("moe_expert_gguf_m8_down_s2")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<8, 2>;
 template [[host_name("moe_expert_gguf_m32_down_s2")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<32, 2>;
+#endif
+#if BQ_PAIRS && BQ_NONE
 template [[host_name("moe_expert_gguf_m8_down_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<8, 0>;
 template [[host_name("moe_expert_gguf_m32_down_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<32, 0>;
+#endif
 // The 16-row passes run only in targets of oQh experts, for their blocks of other formats.
+#if BQ_PAIRS && BQ_SINGLE
 template [[host_name("moe_expert_gguf_m16_down")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<16, 1>;
+#endif
 
 // Grouped rows lie one after the other, or are the step's own rows, which their routes name.
 struct MoeStepRows {
@@ -141,12 +161,18 @@ using MoeExpertGgufMatrixDownKernel = void(device bfloat *, device const MoeTile
                                            device uchar *, device uchar *, device uchar *, device bfloat *,
                                            device const uint *, device const float *, constant MoeGgufExpertParams &,
                                            constant ulong *, uint2, uint2, uint, uint);
+#if BQ_QUADS && BQ_SINGLE
 template [[host_name("moe_expert_gguf_matrix_down")]] kernel MoeExpertGgufMatrixDownKernel
     moe_expert_gguf_matrix_down<1>;
+#endif
+#if BQ_QUADS && BQ_DOUBLE
 template [[host_name("moe_expert_gguf_matrix_down_s2")]] kernel MoeExpertGgufMatrixDownKernel
     moe_expert_gguf_matrix_down<2>;
+#endif
+#if BQ_QUADS && BQ_NONE
 template [[host_name("moe_expert_gguf_matrix_down_s0")]] kernel MoeExpertGgufMatrixDownKernel
     moe_expert_gguf_matrix_down<0>;
+#endif
 
 // The inputs from group `first` on of the plane tile that holds row `column`, as a segment of its own.
 inline MoeGgufSegment moe_segment_part(MoeGgufSegment s, uint column, uint groups, uint first) {
@@ -227,10 +253,12 @@ kernel void moe_expert_gguf_up(device bfloat *input [[buffer(0)]], device const 
                                                       tl, [&](ulong o, float v) { output[o] = bfloat(v); },
                                                       moe_formats<2>(), kMoeColumnTiles);
 }
+#if BQ_PAIRS && BQ_RELU
 template [[host_name("moe_expert_gguf_m8_up_s0_relu2c16")]] kernel decltype(moe_expert_gguf_up<8, ClampedSquare>)
     moe_expert_gguf_up<8, ClampedSquare>;
 template [[host_name("moe_expert_gguf_m32_up_s0_relu2c16")]] kernel decltype(moe_expert_gguf_up<32, ClampedSquare>)
     moe_expert_gguf_up<32, ClampedSquare>;
+#endif
 template <class Activation>
 kernel void moe_expert_gguf_matrix_up(
     device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
@@ -248,8 +276,10 @@ kernel void moe_expert_gguf_matrix_up(
                                      p.up, chunks, group.x, 1, simd_lane, simd_group, tl, scales[simd_group],
                                      moe_formats<2>());
 }
+#if BQ_QUADS && BQ_RELU
 template [[host_name("moe_expert_gguf_matrix_up_s0_relu2c16")]] kernel
     decltype(moe_expert_gguf_matrix_up<ClampedSquare>) moe_expert_gguf_matrix_up<ClampedSquare>;
+#endif
 
 // The same for a down pass on int8 rows: threadgroup (x, y) runs block x of tile y's outputs, 32 columns a simdgroup,
 // and codes it. Halves hold an activation finer than its code.
@@ -285,8 +315,10 @@ kernel void moe_expert_gguf_matrix_coded_up(
     moe_store_block([&](ushort q) { return float4(values[q / 8][row][q % 8]); }, p, output, tiles[t].first_row + row,
                     group.x, simd_lane);
 }
+#if BQ_QUADS && BQ_RELU
 template [[host_name("moe_expert_gguf_matrix_coded_up_s0_relu2c16")]] kernel
     decltype(moe_expert_gguf_matrix_coded_up<ClampedSquare>) moe_expert_gguf_matrix_coded_up<ClampedSquare>;
+#endif
 
 // moe_combine of a prompt's rows and the down product of their shared slices in one pass: the products run while the
 // routed outputs, which lie apart, come from memory. A simdgroup takes 32 columns of 32 rows.
@@ -356,8 +388,12 @@ using MoeCombineSharedKernel = void(device const bfloat *, device const uint *, 
                                     device const bfloat *, device bfloat *, device bfloat *, device uchar *,
                                     device uchar *, device uchar *, constant MoeCombineSharedParams &, uint2, uint,
                                     uint);
+#if BQ_SINGLE
 template [[host_name("moe_combine_shared")]] kernel MoeCombineSharedKernel moe_combine_shared<1>;
+#endif
+#if BQ_DOUBLE
 template [[host_name("moe_combine_shared_s2")]] kernel MoeCombineSharedKernel moe_combine_shared<2>;
+#endif
 
 // Out of line: inlined, Apple9 summed an element wrongly under shader validation. Parks its sums times `scale`
 // in `my`, its stage.
@@ -500,6 +536,7 @@ using MoeExpertGgufGateUpKernel = void(device bfloat *, device const MoeTileDesc
                                        device uchar *, device bfloat *, device const uint *, device const float *,
                                        device const uint *, constant MoeGgufGateUpParams &, constant ulong *, uint2,
                                        uint, uint);
+#if BQ_PAIRS && BQ_SINGLE
 template [[host_name("moe_expert_gguf_m8_gate_up")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<8, 1, 1, MoeSiluGate>;
 template [[host_name("moe_expert_gguf_m16_gate_up")]] kernel MoeExpertGgufGateUpKernel
@@ -512,6 +549,8 @@ template [[host_name("moe_expert_gguf_m8_gate_up_mixed")]] kernel MoeExpertGgufG
     moe_expert_gguf_gate_up<8, 2, 1, MoeSiluGate>;
 template [[host_name("moe_expert_gguf_m32_gate_up_mixed")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<32, 2, 1, MoeSiluGate>;
+#endif
+#if BQ_PAIRS && BQ_DOUBLE
 template [[host_name("moe_expert_gguf_m8_gate_up_s2")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<8, 1, 2, MoeSiluGate>;
 template [[host_name("moe_expert_gguf_m32_gate_up_s2")]] kernel MoeExpertGgufGateUpKernel
@@ -520,6 +559,8 @@ template [[host_name("moe_expert_gguf_m8_gate_up_mixed_s2")]] kernel MoeExpertGg
     moe_expert_gguf_gate_up<8, 2, 2, MoeSiluGate>;
 template [[host_name("moe_expert_gguf_m32_gate_up_mixed_s2")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<32, 2, 2, MoeSiluGate>;
+#endif
+#if BQ_PAIRS && BQ_SOFTCAP
 template [[host_name("moe_expert_gguf_m8_gate_up_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<8, 1, 0, SoftcappedSwiglu<4, 25>>;
 template [[host_name("moe_expert_gguf_m32_gate_up_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
@@ -528,6 +569,7 @@ template [[host_name("moe_expert_gguf_m8_gate_up_mixed_s0_softcap4_25")]] kernel
     moe_expert_gguf_gate_up<8, 2, 0, SoftcappedSwiglu<4, 25>>;
 template [[host_name("moe_expert_gguf_m32_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<32, 2, 0, SoftcappedSwiglu<4, 25>>;
+#endif
 
 // As moe_gguf_gate_up_tile, with the gate's sums in `gate`.
 template <ushort Tables, uint Shared, class Activation, class Output>
@@ -587,18 +629,24 @@ kernel void moe_expert_gguf_matrix_gate_up(
                                                       slots, expert_scales, grouped_routes, p, chunks, group.x,
                                                       simd_lane, simd_group, tl, scales[simd_group], gate);
 }
+#if BQ_QUADS && BQ_SINGLE
 template [[host_name("moe_expert_gguf_matrix_gate_up")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_matrix_gate_up<1, 1, MoeSiluGate>;
 template [[host_name("moe_expert_gguf_matrix_gate_up_mixed")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_matrix_gate_up<2, 1, MoeSiluGate>;
+#endif
+#if BQ_QUADS && BQ_DOUBLE
 template [[host_name("moe_expert_gguf_matrix_gate_up_s2")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_matrix_gate_up<1, 2, MoeSiluGate>;
 template [[host_name("moe_expert_gguf_matrix_gate_up_mixed_s2")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_matrix_gate_up<2, 2, MoeSiluGate>;
+#endif
+#if BQ_QUADS && BQ_SOFTCAP
 template [[host_name("moe_expert_gguf_matrix_gate_up_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_matrix_gate_up<1, 0, SoftcappedSwiglu<4, 25>>;
 template [[host_name("moe_expert_gguf_matrix_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_matrix_gate_up<2, 0, SoftcappedSwiglu<4, 25>>;
+#endif
 
 // Gate/up and down in one dispatch. A down threadgroup polls its tile's ready word at most p.polls times, then marks
 // it given up, and the last gate/up arrival runs the tile. The intermediate needs coherent(device) on both sides.
@@ -681,20 +729,48 @@ using MoeExpertGgufChainedKernel = void(device bfloat *, device const MoeTileDes
                                         device bfloat *, constant MoeGgufChainedParams &, constant ulong *, uint, uint,
                                         uint, uint);
 // One kernel per tile, routing and activation (ops::selectMoe), with one pair table or two (_mixed).
+#if BQ_SINGLE
 #define MOE_CHAINED_INSTANCES(Name, Rows, Matrix)                                                                    \
   template [[host_name(Name "_chained")]] kernel MoeExpertGgufChainedKernel                                          \
       moe_expert_gguf_chained<Rows, 1, 1, MoeSiluGate, Matrix>;                                                      \
   template [[host_name(Name "_chained_mixed")]] kernel MoeExpertGgufChainedKernel                                    \
-      moe_expert_gguf_chained<Rows, 2, 1, MoeSiluGate, Matrix>;                                                      \
+      moe_expert_gguf_chained<Rows, 2, 1, MoeSiluGate, Matrix>;
+#if BQ_PAIRS
+MOE_CHAINED_INSTANCES("moe_expert_gguf_m8", 8, false)
+MOE_CHAINED_INSTANCES("moe_expert_gguf_m32", 32, false)
+#endif
+#if BQ_QUADS
+MOE_CHAINED_INSTANCES("moe_expert_gguf_matrix", 32, true)
+#endif
+#undef MOE_CHAINED_INSTANCES
+#endif
+#if BQ_DOUBLE
+#define MOE_CHAINED_INSTANCES(Name, Rows, Matrix)                                                                    \
   template [[host_name(Name "_chained_s2")]] kernel MoeExpertGgufChainedKernel                                       \
       moe_expert_gguf_chained<Rows, 1, 2, MoeSiluGate, Matrix>;                                                      \
   template [[host_name(Name "_chained_mixed_s2")]] kernel MoeExpertGgufChainedKernel                                 \
-      moe_expert_gguf_chained<Rows, 2, 2, MoeSiluGate, Matrix>;                                                      \
+      moe_expert_gguf_chained<Rows, 2, 2, MoeSiluGate, Matrix>;
+#if BQ_PAIRS
+MOE_CHAINED_INSTANCES("moe_expert_gguf_m8", 8, false)
+MOE_CHAINED_INSTANCES("moe_expert_gguf_m32", 32, false)
+#endif
+#if BQ_QUADS
+MOE_CHAINED_INSTANCES("moe_expert_gguf_matrix", 32, true)
+#endif
+#undef MOE_CHAINED_INSTANCES
+#endif
+#if BQ_SOFTCAP
+#define MOE_CHAINED_INSTANCES(Name, Rows, Matrix)                                                                    \
   template [[host_name(Name "_chained_s0_softcap4_25")]] kernel MoeExpertGgufChainedKernel                           \
       moe_expert_gguf_chained<Rows, 1, 0, SoftcappedSwiglu<4, 25>, Matrix>;                                          \
   template [[host_name(Name "_chained_mixed_s0_softcap4_25")]] kernel MoeExpertGgufChainedKernel                     \
       moe_expert_gguf_chained<Rows, 2, 0, SoftcappedSwiglu<4, 25>, Matrix>;
+#if BQ_PAIRS
 MOE_CHAINED_INSTANCES("moe_expert_gguf_m8", 8, false)
 MOE_CHAINED_INSTANCES("moe_expert_gguf_m32", 32, false)
+#endif
+#if BQ_QUADS
 MOE_CHAINED_INSTANCES("moe_expert_gguf_matrix", 32, true)
+#endif
 #undef MOE_CHAINED_INSTANCES
+#endif

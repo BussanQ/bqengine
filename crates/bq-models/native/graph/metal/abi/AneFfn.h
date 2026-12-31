@@ -1,11 +1,7 @@
 #pragma once
 
 // Parameter layouts and constants of the GPU side of the ANE FFN split (ops/AneFfn.cpp).
-#ifdef __METAL_VERSION__
 #include <metal_stdlib>
-#else
-#include <stdint.h>
-#endif
 
 // Hadamard rotation blocks, in values; a simdgroup rotates ANE_FFN_ROTATION_UNIT at a time.
 #define ANE_FFN_ROTATION_UNIT 128u

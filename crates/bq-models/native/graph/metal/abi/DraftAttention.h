@@ -2,11 +2,7 @@
 
 // Parameter layouts shared by host dispatch code and Metal kernels.
 #include "metal/abi/ExecutionGeometry.h"
-#ifdef __METAL_VERSION__
 #include <metal_stdlib>
-#else
-#include <stdint.h>
-#endif
 
 // The head pairs compiled, as X(query heads, KV heads, kernel suffix, context writers' suffix); the first pair's
 // kernels that compute q/k norms also come with epsilon 1e-5 (_e5).

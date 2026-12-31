@@ -1,10 +1,6 @@
 #pragma once
 
-#ifdef __METAL_VERSION__
 #include <metal_stdlib>
-#else
-#include <stdint.h>
-#endif
 
 struct GgufLora {
   uint32_t rank;         // a multiple of GGUF_STAGED_STEP

@@ -21,7 +21,6 @@ sha2.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 bq-metal.workspace = true
-cxx = "1"
 
 [dev-dependencies]
 serde_json.workspace = true

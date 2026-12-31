@@ -1,10 +1,6 @@
 #pragma once
 
-#ifdef __METAL_VERSION__
 #include <metal_stdlib>
-#else
-#include <stdint.h>
-#endif
 
 // LayerNorm epsilons, unsuffixed as SPLASH_RMS_EPSILON.
 #define SPLASH_VISION_NORM_EPSILON 1e-6

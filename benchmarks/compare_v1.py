@@ -5,6 +5,7 @@ Build: cargo build --locked --release -p bq-engine --example bench_ids
 Also build the tokenization CLI with cargo build --locked --release -p bq-cli.
 A block starts fresh model processes in turn. Each cold wave uses one new salt
 per lane. A hot wave immediately reuses the preceding wave's salts.
+Use --baseline-host PATH to compare two builds of bench_ids without Splash.
 """
 
 import argparse
@@ -182,9 +183,10 @@ def check_bq(a, info):
 
 @contextmanager
 def process(a, name):
-    bq = name == 'bq'
+    bq = name in ('bq', 'baseline')
     if bq:
-        cmd = [a.host, a.model, a.draft, str(a.context), str(a.memory), str(a.lanes), a.rows]
+        host = a.host if name == 'bq' else a.baseline_host
+        cmd = [host, a.model, a.draft, str(a.context), str(a.memory), str(a.lanes), a.rows]
         if base.inkling(a):
             cmd.append('--no-ple')
     else:
@@ -286,12 +288,12 @@ def stats(items):
     }
 
 
-def summary(records):
+def summary(records, other='splash'):
     result = {}
     for case in sorted({r['scenario'] for r in records}):
         group = result[case] = {}
         signatures = {}
-        for name in ('bq', 'splash'):
+        for name in ('bq', other):
             waves = [
                 r for r in records if r['scenario'] == case and r['name'] == name and r['round'] >= 0
             ]
@@ -315,9 +317,21 @@ def summary(records):
             metrics['acceptance'] = sum(x['engine']['accepted_draft_tokens'] for x in rows) / sum(
                 x['engine']['drafted_tokens'] for x in rows
             )
-        require(signatures['bq'].keys() == signatures['splash'].keys(), 'unpaired samples')
-        group['same_text'] = sum(v == signatures['splash'][k] for k, v in signatures['bq'].items())
+        require(signatures['bq'].keys() == signatures[other].keys(), 'unpaired samples')
+        group['same_text'] = sum(v == signatures[other][k] for k, v in signatures['bq'].items())
         group['pairs'] = len(signatures['bq'])
+        if other == 'baseline':
+            # Keep token-by-token parity distinct from rendered text. Special
+            # tokens or tokenizer normalization can hide a different sequence.
+            ids = {
+                (w['name'], w['round'], i): x['confirmed_ids']
+                for w in records
+                if w['scenario'] == case and w['round'] >= 0
+                for i, x in enumerate(w['lanes'])
+            }
+            group['same_ids'] = sum(
+                ids['bq', n, i] == ids[other, n, i] for n, i in signatures['bq']
+            )
     return result
 
 
@@ -327,13 +341,14 @@ def main():
     cli.add_argument('--draft', type=Path, required=True)
     cli.add_argument('--bin', type=Path, default=Path('target/release/bqengine'))
     cli.add_argument('--host', type=Path, default=Path('target/release/examples/bench_ids'))
+    cli.add_argument('--baseline-host', type=Path, help='compare against another bench_ids build')
     cli.add_argument('--rows', choices=['auto', 'all'], default='auto')
     cli.add_argument('--lanes', type=int, default=1)
     cli.add_argument('--context', type=int, default=9216)
     cli.add_argument('--memory', type=int, default=27648)
     cli.add_argument('--cases', nargs='+', choices=CASES, default=['code', 'write', 'zh'])
     cli.add_argument('--hot', action='store_true', help='repeat code wave for immediate RAM reuse')
-    cli.add_argument('--first', choices=['bq', 'splash'], default='bq')
+    cli.add_argument('--first', choices=['bq', 'splash', 'baseline'], default='bq')
     cli.add_argument('--out', type=Path, required=True)
     cli.add_argument('--smoke', action='store_true')
     a = cli.parse_args()
@@ -342,8 +357,14 @@ def main():
     base.configure_model(a)
     require(len(a.cases) == len(set(a.cases)) and (not a.hot or 'code' in a.cases), 'invalid scenarios')
     require(1 <= a.lanes <= 64, 'invalid lane count')
-    version = sp.check_output(['splash', '--version'], text=True).strip()
-    require(version == 'Splash 1.9.3', 'unexpected Splash version')
+    other = 'baseline' if a.baseline_host else 'splash'
+    require(a.first in ('bq', other), 'first engine does not match comparison')
+    if a.baseline_host:
+        version = 'bench_ids'
+        require(not a.host.samefile(a.baseline_host), 'expected two different executables')
+    else:
+        version = sp.check_output(['splash', '--version'], text=True).strip()
+        require(version == 'Splash 1.9.3', 'unexpected Splash version')
     warm, per, blocks = (0, 1, 1) if a.smoke else (3, 5, 2)
     jobs = {}
     prompts = {}
@@ -364,6 +385,8 @@ def main():
     prime = SimpleNamespace(generate=16, temperature=0.0, seed=42, repo=a.repo)
     files = base.model_files(a.model, a.draft)
     tracked = files + [a.host, a.bin]
+    if a.baseline_host:
+        tracked.append(a.baseline_host)
     ident = [base.identity(p) for p in tracked]
     records = []
     with a.out.open('x') as out:
@@ -399,8 +422,10 @@ def main():
             'measurements_per_block': per,
             'files': base.manifest(files, not a.smoke),
         }
+        if a.baseline_host:
+            cfg['baseline_hash'] = base.digest(a.baseline_host.read_bytes())
         emit({'config': cfg})
-        order = [a.first, 'splash' if a.first == 'bq' else 'bq']
+        order = [a.first, other if a.first == 'bq' else 'bq']
         run_id = uuid.uuid4().hex
         for b in range(blocks):
             for name in order:
@@ -412,21 +437,24 @@ def main():
                             salts = [f'{run_id}-{b}-{i}-{key}-{j}' for j in range(a.lanes)]
                             for hot in range(2 if a.hot and key == 'code' else 1):
                                 rows, wall = request(scenario, prompts[key], salts)
-                                for x in rows:
+                                label = key + ('-hot' if hot else '')
+                                for lane, x in enumerate(rows):
+                                    sample = f'{name} block {b} round {i} {label} lane {lane}'
                                     require(
                                         x['prompt'] == scenario.tokens
                                         and x['output'] == scenario.generate,
-                                        f'wrong token budget {key}: {x["prompt"]} / {x["output"]}',
+                                        f'{sample}: wrong token budget {x["prompt"]} / {x["output"]}',
                                     )
                                     require(
-                                        bool(x['cached']) == bool(hot) and x['engine']['cycles'] > 0,
-                                        f'bad reuse or inactive draft {key}: {x["cached"]}',
+                                        bool(x['cached']) == bool(hot),
+                                        f'{sample}: unexpected cached tokens {x["cached"]}',
                                     )
+                                    require(x['engine']['cycles'] > 0, f'{sample}: inactive draft')
                                 r = {
                                     'block': b,
                                     'round': i if i < 0 else b * per + i,
                                     'name': name,
-                                    'scenario': key + ('-hot' if hot else ''),
+                                    'scenario': label,
                                     'lanes': rows,
                                     'wave_ms': wall,
                                     'aggregate_tok_s': 1000 * sum(x['output'] for x in rows) / wall,
@@ -442,17 +470,15 @@ def main():
                     emit({'stop': name, 'block': b, 'status': status()})
                 require(ident == [base.identity(p) for p in tracked], 'binary or model changed')
             order.reverse()
-        report = summary(records)
+        report = summary(records, other)
         emit({'summary': report})
+        metric = 'decode_tok_s' if a.lanes == 1 else 'aggregate_tok_s'
         for key, g in report.items():
-            print(
-                key,
-                g['same_text'],
-                '/',
-                g['pairs'],
-                'equal',
-                *(f'{k} {g[k]["decode_tok_s"]["median"]:.2f}' for k in order),
-            )
+            parity = f'{g["same_text"]}/{g["pairs"]} equal texts'
+            if 'same_ids' in g:
+                parity += f', {g["same_ids"]}/{g["pairs"]} equal token sequences'
+            rates = (f'{k} {g[k][metric]["median"]:.2f}' for k in ('bq', other))
+            print(key, parity, metric, *rates)
 
 
 if __name__ == '__main__':

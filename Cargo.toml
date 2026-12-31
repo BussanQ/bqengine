@@ -8,7 +8,6 @@ members = [
     "crates/bq-tokenizer",
     "crates/bq-cache",
     "crates/bq-models",
-    "crates/bq-models/native",
     "crates/bq-core",
     "crates/bq-hub",
     "crates/bq-vision",
@@ -57,4 +56,3 @@ tokio = { version = "1", features = ["sync", "rt"] }
 sha2 = "0.10"
 tempfile = "3"
 base64 = "0.22"
-cc = { version = "1", features = ["parallel"] }

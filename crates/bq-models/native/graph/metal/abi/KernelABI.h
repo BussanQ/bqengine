@@ -1,6 +1,6 @@
 #pragma once
 
-// Shader prelude. The ABI headers below also compile as host C++; their
+// Shader prelude. Rust derives matching parameter types from these headers. The
 // shared parameter layouts use fixed-width scalars and explicit padding.
 
 #include "metal/abi/AneFfn.h"

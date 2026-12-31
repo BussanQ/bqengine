@@ -33,5 +33,5 @@ pub use bq_models::Capabilities;
 /// Supported layouts built into this binary, without opening a device or model.
 #[cfg(target_os = "macos")]
 pub fn capabilities() -> anyhow::Result<Vec<Capabilities>> {
-    Ok(bq_models::capabilities()?)
+    bq_models::capabilities()
 }

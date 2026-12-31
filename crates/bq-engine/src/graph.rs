@@ -1,10 +1,9 @@
-//! Single-owner execution loop. All events cross the bridge after the native
-//! command has returned. Never call back into an active GPU scheduler.
+//! Single-owner execution loop. Deliver events after the GPU step returns.
 use super::*;
 use crate::{decode::Decoder, engine::Pending};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use bq_hub::Assembly;
-use bq_models::{Options, Runtime, Signal, SignalKind, Wake};
+use bq_models::{Options, Runtime, Signal, SignalKind};
 use bq_scheduler::{Backend, Submission, Update};
 use bq_tokenizer::Codec;
 use std::{
@@ -23,9 +22,8 @@ struct Lane {
     stopped: bool,
 }
 
-type Handle = cxx::UniquePtr<Runtime>;
 pub(crate) struct Graph {
-    runtime: Handle,
+    runtime: Runtime,
     options: Options,
     codec: Arc<Codec>,
     context: u32,
@@ -35,19 +33,13 @@ pub(crate) struct Graph {
     assembly: Assembly,
 }
 
-fn start(options: &Options) -> Result<Handle> {
-    let graph = bq_models::open(options, Box::new(Wake(thread::current())))?;
-    ensure!(!graph.is_null(), "runtime initialization failed");
-    Ok(graph)
-}
-
 fn elapsed(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1e3
 }
 
 impl Graph {
     pub fn open(assembly: Assembly, options: Options, codec: Arc<Codec>) -> Result<Self> {
-        let runtime = start(&options)?;
+        let runtime = bq_models::open(&options)?;
         let context = runtime.counters()?.context;
         ensure!(context > 0, "empty context after admission");
         Ok(Self {
@@ -84,7 +76,7 @@ impl Graph {
                     out.push((id, Ok(event)));
                 }
                 if lane.decoder.matched && !lane.stopped {
-                    self.runtime.pin_mut().cancel(id, true)?;
+                    self.runtime.cancel(id, true)?;
                     lane.stopped = true;
                 }
             }
@@ -96,9 +88,7 @@ impl Graph {
                         .as_mut()
                         .context("mask requested for free text")?
                         .masks(&s.tokens, &s.parents)?;
-                    self.runtime
-                        .pin_mut()
-                        .supply(id, &masks.words, &masks.forced)?;
+                    self.runtime.supply(id, &masks.words, &masks.forced)?;
                 }
             }
             SignalKind::Done => {
@@ -138,20 +128,19 @@ impl Graph {
                 self.lanes.remove(&id);
                 out.push((id, Err(anyhow!(s.message))));
             }
-            _ => bail!("unknown runtime signal"),
         }
         Ok(())
     }
 
     fn settle(&mut self) -> Result<()> {
         let until = Instant::now() + Duration::from_secs(60);
-        while !self.runtime.idle() || !self.runtime.pin_mut().flush()? {
+        while !self.runtime.idle() || !self.runtime.flush()? {
             ensure!(
                 Instant::now() < until,
                 "timed out draining GPU commands and cache transfers"
             );
-            let delay = self.runtime.pin_mut().tick()?;
-            let _ = self.runtime.pin_mut().drain()?;
+            let delay = self.runtime.tick()?;
+            let _ = self.runtime.drain()?;
             if delay > 0. {
                 thread::park_timeout(Duration::from_millis(5));
             }
@@ -173,12 +162,13 @@ impl Backend<Pending> for Graph {
             job.deadline_ms = end.saturating_duration_since(Instant::now()).as_secs_f64() * 1e3;
             ensure!(job.deadline_ms > 0., "request deadline exceeded");
         }
-        self.runtime.pin_mut().submit(&job)?;
+        let input = job.prompt.len() as u32;
+        self.runtime.submit(job)?;
         self.started.push((
             id,
             Ok(Event::Start {
                 id,
-                input_tokens: job.prompt.len() as u32,
+                input_tokens: input,
             }),
         ));
         self.lanes.insert(
@@ -186,7 +176,7 @@ impl Backend<Pending> for Graph {
             Lane {
                 since,
                 decoder,
-                input: job.prompt.len() as u32,
+                input,
                 metrics: Metrics::default(),
                 cached: 0,
                 stopped: false,
@@ -197,21 +187,21 @@ impl Backend<Pending> for Graph {
     fn cancel(&mut self, id: u64) -> Result<()> {
         if let Some(lane) = self.lanes.get_mut(&id) {
             lane.stopped = true;
-            self.runtime.pin_mut().cancel(id, false)?;
+            self.runtime.cancel(id, false)?;
         }
         Ok(())
     }
     fn tick(&mut self, out: &mut Vec<Update>) -> Result<Duration> {
         // Report acceptance before any tokens, including queued cancellations.
         out.append(&mut self.started);
-        let delay = self.runtime.pin_mut().tick()?;
-        let events = self.runtime.pin_mut().drain()?;
+        let delay = self.runtime.tick()?;
+        let events = self.runtime.drain()?;
         let wake = !events.is_empty();
         for signal in events {
             let id = signal.id;
             if let Err(error) = self.handle(signal, out) {
                 self.lanes.remove(&id);
-                self.runtime.pin_mut().cancel(id, false)?;
+                self.runtime.cancel(id, false)?;
                 out.push((id, Err(error)));
             }
         }
@@ -263,18 +253,18 @@ impl Backend<Pending> for Graph {
         self.settle()?;
         // The persistent tier holds its lock as long as the graph is alive.
         // Close it before removing its own records. Keep the same context on reopen.
-        let close = self.runtime.pin_mut().close(true);
+        let close = self.runtime.close(true);
         self.options.context = self.context;
-        self.runtime = start(&self.options)?;
+        self.runtime = bq_models::open(&self.options)?;
         close?;
         Ok(())
     }
     fn shutdown(&mut self) -> Result<()> {
         for &id in self.lanes.keys() {
-            self.runtime.pin_mut().cancel(id, false)?;
+            self.runtime.cancel(id, false)?;
         }
         self.settle()?;
-        self.runtime.pin_mut().close(false)?;
+        self.runtime.close(false)?;
         Ok(())
     }
 }

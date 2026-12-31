@@ -723,6 +723,13 @@ template <class F> using FmtSplitLeading = FmtSplit<F, false>;
 #undef QUANT_FORMAT_META
 
 // Every format as X(type, name); the name must be the one in kQuantFormats.
+// The Rust weight plan can restrict standalone projection entry points
+// to the formats actually uploaded. Type declarations and ABI tables
+// always cover every format. Tests also build the complete library.
+#ifndef BQ_QUANT_ENTRY
+#define BQ_QUANT_ENTRY(K, F, f) K(F, f)
+#endif
+
 #define QUANT_AFFINE_FORMATS(X)                                                                                     \
   X(FmtAF2G32, af2g32) X(FmtAF2G64, af2g64) X(FmtAF2G128, af2g128) X(FmtAF3G32, af3g32) X(FmtAF3G64, af3g64)      \
   X(FmtAF3G128, af3g128) X(FmtAF4G32, af4g32) X(FmtAF4G64, af4g64) X(FmtAF4G128, af4g128) X(FmtAF5G32, af5g32)    \
@@ -752,7 +759,8 @@ QUANT_FORMATS(QUANT_FORMAT_OF)
 
 // Runs body(F()) for a run-time format id, which must be the same in the whole threadgroup. An unknown id takes the
 // first format: every path must run a body, or shader validation fails.
-#define QUANT_FORMAT_CASE(F, f) case F::Id: body(F()); break;
+#define BQ_QUANT_CASE(F, f) case F::Id: body(F()); break;
+#define QUANT_FORMAT_CASE(F, f) BQ_QUANT_ENTRY(BQ_QUANT_CASE, F, f)
 template <class Body>
 inline void quant_format_switch(uint format, Body body) {
   switch (format) {
@@ -770,6 +778,7 @@ inline void quant_register_format_switch(uint format, Body body) {
   }
 }
 #undef QUANT_FORMAT_CASE
+#undef BQ_QUANT_CASE
 #define QUANT_SPLIT_FORMATS(X)                                                                                      \
   X(FmtQ80, q80) X(FmtAF8G32, af8g32) X(FmtAF8G64, af8g64) X(FmtAF8G128, af8g128) X(FmtZP8G32, zp8g32)             \
   X(FmtZP8G64, zp8g64) X(FmtZP8G128, zp8g128)

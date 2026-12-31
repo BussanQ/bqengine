@@ -21,6 +21,8 @@ pub(super) const PROJECTIONS: &str = concat!(
     "\n",
     include_str!("../../../../../kernels/inkling/splash/repack.metal"),
     "\n",
+    include_str!("../../../../../kernels/quant/af4g64.metal"),
+    "\n",
     include_str!("../../../../../kernels/inkling/splash/staging.metal"),
     "\n",
     include_str!("../../../../../kernels/inkling/splash/register.metal"),

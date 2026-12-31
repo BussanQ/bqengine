@@ -2,11 +2,7 @@
 
 // Parameters of the n-gram embedding kernels (kernels/shared/ngram_embedding.metal, ops/NgramEmbedding.cpp),
 // Qwen4's PLE.
-#ifdef __METAL_VERSION__
 #include <metal_stdlib>
-#else
-#include <stdint.h>
-#endif
 
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/HyperConnection.h"

@@ -25,13 +25,8 @@
 // Their planes hold integer codes as the GGUF format of that width does, NVFP4's as MXFP4's, E4M3 bytes as Q8_0's.
 // BF16 and F16 values are g * x with an FP32 g, 1 for a GGUF tensor. NVFP4_64, BF16_64, F16_64 and FP8_128 are the
 // forms of smaller blocks, for rows that are not whole 256-element blocks and for FP8 scaled per 128 elements.
-#ifdef __METAL_VERSION__
 #include <metal_stdlib>
 #define QUANT_CONSTANT constant constexpr
-#else
-#include <stdint.h>
-#define QUANT_CONSTANT inline constexpr
-#endif
 
 // Format ids index kQuantFormats. A new format takes the next id: the weight goldens' fixtures are seeded by it.
 #define GGUF_FMT_Q4K 0u
@@ -225,18 +220,6 @@ inline constexpr bool quant_uniform_q4k(uint32_t scales, uint32_t mins, uint32_t
   const uint32_t m = mins & 63u;
   return scales == 0x01010101u && mins == (m | (m >> 4) << 6) * 0x01010101u && upper == (1u | (m & 15u) << 4) * 0x01010101u;
 }
-#ifndef __METAL_VERSION__
-// The format of an id that may be GGUF_FMT_Q4K_UNIFORM or have GGUF_FMT_SPLIT or GGUF_FMT_LEADING, with their planes.
-inline constexpr QuantFormat quant_planes(uint32_t id) {
-  QuantFormat format = kQuantFormats[id & (GGUF_FMT_Q4K_UNIFORM - 1)];
-  if (id == GGUF_FMT_Q4K_UNIFORM) format.meta_bytes = QUANT_UNIFORM_META_BYTES;
-  if (id & (GGUF_FMT_SPLIT | GGUF_FMT_LEADING)) {
-    format.plane0_bytes = QUANT_LEADING_BYTES;
-    format.plane1_bytes = id & GGUF_FMT_SPLIT ? QUANT_TRAILING_BYTES : 0;
-  }
-  return format;
-}
-#endif
 // Whether the loader writes the format's native blocks, rather than a GGUF file.
 inline constexpr bool quant_loader_format(uint32_t format) {
   return quant_affine_format(format) || format == GGUF_FMT_NVFP4 || format == GGUF_FMT_NVFP464 ||

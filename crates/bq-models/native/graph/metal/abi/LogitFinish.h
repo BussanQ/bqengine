@@ -1,11 +1,7 @@
 #pragma once
 
 // Parameters of the logit finish (kernels/shared/logit_finish.metal, ops/LogitFinish.cpp).
-#ifdef __METAL_VERSION__
 #include <metal_stdlib>
-#else
-#include <stdint.h>
-#endif
 
 #define LOGIT_FINISH_THREADS 256u
 

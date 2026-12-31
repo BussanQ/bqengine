@@ -1,5 +1,16 @@
 # 自检、单算子基准与对照测试
 
+## 比较两个版本的批处理引擎
+
+`compare_v1.py` 的 `--baseline-host` 接受另一个版本的 `bench_ids` 可执行文件。两个宿主分时使用同一设备，读取完全相同的输入 ID 和缓存盐。脚本分别统计全文相同和所有确认 ID 相同的请求对数。构建方法、各模型参数及复核命令见 [Rust 迁移与同机对照](rust-port-v1.md)。省略该参数时仍与 Splash 1.9.3 对照。
+
+用 `report_v1.py` 复核时，指定 `--require-fixed-parity` 可逐对检查两版宿主的固定验证结果，包括确认 ID、文本、缓存用量、验证轮数、提议数和接受数。指定 `--min-rate-ratio 1` 则要求每个场景的速度中位数至少等于对照端。单路采用解码速度，多路采用整批吞吐。任意一项未通过，脚本会列出差异并返回非零退出码。每次传入同一个模型的结果文件。
+
+```sh
+python3 -B benchmarks/report_v1.py --require-fixed-parity --min-rate-ratio 1 \
+  "$OUT/qwen4/all-1.jsonl" "$OUT/qwen4/auto-1.jsonl" "$OUT/qwen4/auto-4.jsonl"
+```
+
 ## 无模型自检
 
 内核源码嵌入二进制，由系统 Metal 运行时编译。下面是按模块运行的检查。

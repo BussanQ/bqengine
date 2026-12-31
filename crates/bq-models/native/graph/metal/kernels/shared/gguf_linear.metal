@@ -190,7 +190,9 @@ static_assert(gguf_fragment_simdgroups(GGUF_ROW_GROUP_ROWS) == 2, "two simdgroup
 #define GGUF_DECODE(tile, Tile, F, f) \
   template [[host_name("gguf_decode_" #f "_" #tile)]] kernel GgufDecodeKernel gguf_decode<F, Tile>;
 #define GGUF_DECODE_FORMAT(F, f) GGUF_DECODE_TILES(GGUF_DECODE, F, f)
-QUANT_FORMATS(GGUF_DECODE_FORMAT)
+#define BQ_FOR_FORMAT(F, f) BQ_QUANT_ENTRY(GGUF_DECODE_FORMAT, F, f)
+QUANT_FORMATS(BQ_FOR_FORMAT)
+#undef BQ_FOR_FORMAT
 GGUF_DECODE_FORMAT(FmtQ4KUniform, q4ku)
 #undef GGUF_DECODE_FORMAT
 #undef GGUF_DECODE
@@ -266,14 +268,18 @@ inline void gguf_leading_planes(thread device uchar *&w0, thread device uchar *&
   GGUF_PREFILL(F, f, a, EpNone, bfloat) GGUF_PREFILL(F, f, a_f32, EpNone, float)                                   \
   GGUF_PREFILL(F, f, r, EpResidual, bfloat) GGUF_PREFILL(F, f, g, EpUpWithGate, bfloat)                            \
   GGUF_PREFILL(F, f, c, EpClampedSquare, bfloat)
-QUANT_FORMATS(GGUF_PREFILL_FORMAT)
+#define BQ_FOR_FORMAT(F, f) BQ_QUANT_ENTRY(GGUF_PREFILL_FORMAT, F, f)
+QUANT_FORMATS(BQ_FOR_FORMAT)
+#undef BQ_FOR_FORMAT
 GGUF_PREFILL_FORMAT(FmtQ4KUniform, q4ku)
 #undef GGUF_PREFILL_FORMAT
 // A vocabulary head's split planes, and the leading ones alone.
 #define GGUF_PREFILL_SPLIT_FORMAT(F, f)                                                                            \
   GGUF_PREFILL(FmtSplitWhole<F>, f##_split, a_f32, EpNone, float)                                                  \
   GGUF_PREFILL(FmtSplitLeading<F>, f##_leading, a_f32, EpNone, float)
-QUANT_SPLIT_FORMATS(GGUF_PREFILL_SPLIT_FORMAT)
+#define BQ_FOR_FORMAT(F, f) BQ_QUANT_ENTRY(GGUF_PREFILL_SPLIT_FORMAT, F, f)
+QUANT_SPLIT_FORMATS(BQ_FOR_FORMAT)
+#undef BQ_FOR_FORMAT
 #undef GGUF_PREFILL_SPLIT_FORMAT
 #undef GGUF_PREFILL
 
@@ -340,10 +346,14 @@ kernel void gguf_prefill_fused(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS
   GGUF_PREFILL_SHARED(F, f, a, EpNone, bfloat) GGUF_PREFILL_SHARED(F, f, a_f32, EpNone, float)                     \
   GGUF_PREFILL_SHARED(F, f, r, EpResidual, bfloat) GGUF_PREFILL_SHARED(F, f, g, EpUpWithGate, bfloat)              \
   GGUF_PREFILL_SHARED(F, f, c, EpClampedSquare, bfloat)
-QUANT_WIDE_FORMATS(GGUF_PREFILL_SHARED_FORMAT)
+#define BQ_FOR_FORMAT(F, f) BQ_QUANT_ENTRY(GGUF_PREFILL_SHARED_FORMAT, F, f)
+QUANT_WIDE_FORMATS(BQ_FOR_FORMAT)
+#undef BQ_FOR_FORMAT
 #undef GGUF_PREFILL_SHARED_FORMAT
 #define GGUF_PREFILL_SHARED_SPLIT_FORMAT(F, f) GGUF_PREFILL_SHARED(FmtSplitWhole<F>, f##_split, a_f32, EpNone, float)
-QUANT_SPLIT_FORMATS(GGUF_PREFILL_SHARED_SPLIT_FORMAT)
+#define BQ_FOR_FORMAT(F, f) BQ_QUANT_ENTRY(GGUF_PREFILL_SHARED_SPLIT_FORMAT, F, f)
+QUANT_SPLIT_FORMATS(BQ_FOR_FORMAT)
+#undef BQ_FOR_FORMAT
 #undef GGUF_PREFILL_SHARED_SPLIT_FORMAT
 #undef GGUF_PREFILL_SHARED
 
@@ -409,7 +419,9 @@ __attribute__((always_inline)) inline void gguf_prefill_mix(
       return float4(*reinterpret_cast<device const bfloat4 *>(rows + ulong(row) * width + s * hidden + column));   \
     }, params, group.x, grid.x, simd_group, simd_lane, stage, tl);                                                 \
   }
-QUANT_FORMATS(GGUF_PREFILL_MIX)
+#define BQ_FOR_FORMAT(F, f) BQ_QUANT_ENTRY(GGUF_PREFILL_MIX, F, f)
+QUANT_FORMATS(BQ_FOR_FORMAT)
+#undef BQ_FOR_FORMAT
 GGUF_PREFILL_MIX(FmtQ4KUniform, q4ku)
 #undef GGUF_PREFILL_MIX
 // Over the bf16 streams of a coded norm, which left no normalized rows, plus a block output yet to be added.
@@ -465,7 +477,9 @@ template [[host_name("gguf_prefill_q80_u_streams_branch")]] kernel decltype(gguf
   GGUF_PREFILL_DENSE(F, f, _silu_gated, DenseSiluGated, bfloat)                                                    \
   GGUF_PREFILL_DENSE(F, f, _residual, DenseResidual, float)                                                        \
   GGUF_PREFILL_DENSE(F, f, _scaled_residual, DenseScaledResidual, float)
-QUANT_DENSE_FORMATS(GGUF_PREFILL_DENSE_FORMAT)
+#define BQ_FOR_FORMAT(F, f) BQ_QUANT_ENTRY(GGUF_PREFILL_DENSE_FORMAT, F, f)
+QUANT_DENSE_FORMATS(BQ_FOR_FORMAT)
+#undef BQ_FOR_FORMAT
 #undef GGUF_PREFILL_DENSE_FORMAT
 #undef GGUF_PREFILL_DENSE
 #undef GGUF_PREFILL_TABLES

@@ -10,7 +10,7 @@ BQEngine 是面向 Apple Silicon 的 **Rust + Metal 底层推理引擎**，优�
 |---|---|
 | 项目名称 | BQEngine |
 | 开发目录 | `~/Documents/code/mydev/bqengine` |
-| 开发语言 | Rust + Metal Shading Language，内置扩展图采用 C++20 与 Objective-C++ |
+| 开发语言 | Rust + Metal Shading Language |
 | 对标项目 | [Splash 1.9.3](https://github.com/incoai/splash/releases/tag/1.9.3) |
 | 首要平台 | macOS Apple Silicon |
 | 首要模型 | Qwen4-35B-A3B |
@@ -87,7 +87,7 @@ BQEngine
 |---|---|
 | 核心语言 | Rust |
 | GPU 计算 | Metal、MSL |
-| Metal 调用 | objc2-metal 和内置 Objective-C++ 后端 |
+| Metal 调用 | Rust 通过 objc2-metal 调用系统 Metal 框架 |
 | 异步运行时 | Tokio |
 | CLI | Clap |
 | 数据序列化 | Serde |
@@ -98,7 +98,7 @@ BQEngine
 | 结构化生成 | llguidance |
 | 性能分析 | Instruments、Metal System Trace |
 
-**引擎独立构建和运行。** Rust 提供进程内 API、请求管理和直接 GGUF 执行路径。扩展模型、批处理和高级缓存保留从 Splash 1.9.3 直接移植的 C++20、Objective-C++ 与 Metal 源码，随 Cargo 静态构建。来源、修改和授权见[内置计算图说明](../crates/bq-models/native/README.md)。不依赖外部 Splash、llama.cpp、MLX 或 Python 运行时。MLX 4bit 是权重格式。
+**引擎独立构建和运行。** Rust 提供进程内 API、请求管理和直接 GGUF 执行路径。扩展模型、批处理和缓存均由 Rust 实现。构建时从内置 Metal 头文件生成参数结构体，嵌入移植自 Splash 1.9.3 的着色器。来源、修改和授权见[内置计算图说明](../crates/bq-models/native/README.md)。不依赖外部 Splash、llama.cpp、MLX 或 Python 运行时。MLX 4bit 是权重格式。
 
 GPU 内核使用 MSL。Rust 管理请求生命周期、输入、流式事件和取消。直接路径由 Rust 编排 GPU 命令。扩展路径通过进程内类型化接口调用批处理器、模型执行图和内存管理器。
 
@@ -387,9 +387,9 @@ bqengine/
 │   ├── bq-ops/              # 推理算子
 │   ├── bq-formats/          # GGUF、Safetensors
 │   ├── bq-tokenizer/        # 分词与对话模板
-│   ├── bq-models/           # 架构、资源和调度桥接
-│   │   ├── bridge/
-│   │   └── native/          # bq-graph-sys 和内置 Metal 计算图
+│   ├── bq-models/           # 架构、资源和调度
+│   │   ├── src/             # Rust 模型运行时、权重和算子
+│   │   └── native/          # Metal 着色器、参数定义和授权
 │   ├── bq-dflash/           # DFlash2 推测解码
 │   ├── bq-sampling/         # 采样器
 │   ├── bq-cache/            # 多级缓存

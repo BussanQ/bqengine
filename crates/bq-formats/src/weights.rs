@@ -15,6 +15,9 @@ impl<T: AsRef<[u8]>> Gguf<T> {
             .with_context(|| format!("missing metadata: {key}"))?;
         Ok((ty, Reader(&self.storage.as_ref()[start..end])))
     }
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.fields.keys().map(String::as_str)
+    }
     pub fn has(&self, key: &str) -> bool {
         self.fields.contains_key(key)
     }
@@ -51,6 +54,24 @@ impl<T: AsRef<[u8]>> Gguf<T> {
         let (ty, count, mut r) = self.array(key)?;
         ensure!(ty == 8, "expected string array for {key}");
         (0..count).map(|_| r.string()).collect()
+    }
+    /// Numeric metadata, including signed coefficients. Callers that
+    /// require exact unsigned indices use integers() instead.
+    pub fn numbers(&self, key: &str) -> Result<Vec<f64>> {
+        let (ty, count, mut r) = self.array(key)?;
+        (0..count)
+            .map(|_| {
+                Ok(match ty {
+                    1 => i8::from_le_bytes(r.take(1)?.try_into()?) as f64,
+                    3 => i16::from_le_bytes(r.take(2)?.try_into()?) as f64,
+                    5 => i32::from_le_bytes(r.take(4)?.try_into()?) as f64,
+                    11 => i64::from_le_bytes(r.take(8)?.try_into()?) as f64,
+                    6 => f32::from_bits(r.u32()?) as f64,
+                    12 => f64::from_le_bytes(r.take(8)?.try_into()?),
+                    _ => r.integer(ty)? as f64,
+                })
+            })
+            .collect()
     }
     pub fn integers(&self, key: &str) -> Result<Vec<u64>> {
         let (ty, count, mut r) = self.array(key)?;
@@ -135,13 +156,15 @@ impl WeightPages {
 
 pub struct Weights {
     shards: Vec<Arc<Gguf>>,
+    files: Vec<std::fs::File>,
     index: HashMap<String, (usize, usize)>,
     identity: u64,
 }
 
 impl Weights {
     pub fn open(path: &Path) -> Result<Self> {
-        let first = Gguf::open(path)?;
+        let (first, handle) = Gguf::open_shard(path)?;
+        let mut files = vec![handle];
         let count = if first.has("split.count") {
             first.integer("split.count")?
         } else {
@@ -166,7 +189,9 @@ impl Weights {
         let mut key = DefaultHasher::new();
         for (n, path) in paths.iter().enumerate() {
             if n > 0 {
-                shards.push(Arc::new(Gguf::open(path)?));
+                let (part, handle) = Gguf::open_shard(path)?;
+                shards.push(Arc::new(part));
+                files.push(handle);
             }
             let shard = &shards[n];
             if count > 1 {
@@ -203,6 +228,7 @@ impl Weights {
         }
         Ok(Self {
             shards,
+            files,
             index,
             identity: key.finish(),
         })
@@ -223,19 +249,52 @@ impl Weights {
             .with_context(|| format!("missing tensor {name}"))?;
         Ok(&self.shards[n].tensors[i].dimensions)
     }
+    /// Read-only descriptor and absolute byte offset for random access to
+    /// the tensor. The descriptor refers to the same inode as the mapping.
+    pub fn tensor_file(&self, name: &str) -> Result<(std::fs::File, u64)> {
+        let &(n, i) = self
+            .index
+            .get(name)
+            .with_context(|| format!("missing tensor {name}"))?;
+        Ok((
+            self.files[n].try_clone()?,
+            self.shards[n].tensors[i].offset as u64,
+        ))
+    }
     /// Return a page-aligned view only if the complete pages belong to this
     /// file. The caller can use a regular copy for an unpadded final tensor.
     pub fn tensor_pages(&self, name: &str, page: usize) -> Result<Option<WeightPages>> {
-        ensure!(page.is_power_of_two(), "invalid page size");
         let &(n, i) = self
             .index
             .get(name)
             .with_context(|| format!("missing tensor {name}"))?;
         let shard = &self.shards[n];
-        let matrix = shard.flat(i)?;
-        let start = shard.tensors[i].offset;
+        self.tensor_view_pages(name, shard.flat(i)?.bytes(), page)
+    }
+
+    /// Page span for a packed tensor validated by another format table.
+    /// Reject views outside this tensor (including adjacent mappings).
+    pub fn tensor_view_pages(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        page: usize,
+    ) -> Result<Option<WeightPages>> {
+        ensure!(
+            page.is_power_of_two() && !bytes.is_empty(),
+            "invalid mapped range"
+        );
+        let (tensor, span) = self.tensor_span(name)?;
+        let start = bytes
+            .as_ptr()
+            .addr()
+            .checked_sub(span.as_ptr().addr())
+            .filter(|&at| at <= span.len() && bytes.len() <= span.len() - at)
+            .context("tensor view outside its mapping")?
+            + tensor.offset;
+        let shard = &self.shards[self.index[name].0];
         let first = start / page * page;
-        let Some(end) = (start + matrix.bytes().len()).checked_next_multiple_of(page) else {
+        let Some(end) = (start + bytes.len()).checked_next_multiple_of(page) else {
             return Ok(None);
         };
         if end > shard.storage.len() || !shard.storage.as_ptr().addr().is_multiple_of(page) {
@@ -260,5 +319,24 @@ impl Weights {
             s.tensors[i].dimensions
         );
         s.flat(i).with_context(|| format!("loading {name}"))
+    }
+}
+
+impl Weights {
+    /// Tensor descriptor and the file range up to the next tensor (including alignment
+    /// padding). Callers with additional quantized formats must validate their
+    /// own block geometry and truncate the range to exactly the required size.
+    pub fn tensor_span(&self, name: &str) -> Result<(&super::TensorInfo, &[u8])> {
+        let &(shard, i) = self
+            .index
+            .get(name)
+            .with_context(|| format!("missing tensor {name}"))?;
+        let file = &self.shards[shard];
+        let tensor = &file.tensors[i];
+        let end = file
+            .tensors
+            .get(i + 1)
+            .map_or(file.storage.len(), |next| next.offset);
+        Ok((tensor, &file.storage[tensor.offset..end]))
     }
 }

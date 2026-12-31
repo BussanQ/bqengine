@@ -1,11 +1,7 @@
 #pragma once
 
 // Parameter layouts shared by host dispatch code and Metal kernels.
-#ifdef __METAL_VERSION__
 #include <metal_stdlib>
-#else
-#include <stdint.h>
-#endif
 
 // Widths, strides and columns are in bf16 values (ops::RowCopy).
 struct RowCopyParams {

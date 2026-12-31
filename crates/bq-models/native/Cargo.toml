@@ -1,9 +1,0 @@
-[package]
-name = "bq-graph-sys"
-version.workspace = true
-edition.workspace = true
-publish.workspace = true
-links = "bq_graph"
-
-[build-dependencies]
-cc.workspace = true

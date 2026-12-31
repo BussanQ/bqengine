@@ -1,10 +1,6 @@
 #pragma once
 
-#ifdef __METAL_VERSION__
 #include <metal_stdlib>
-#else
-#include <stdint.h>
-#endif
 
 #include "metal/abi/PagedAttention.h"
 #include "metal/abi/VerifyTree.h"

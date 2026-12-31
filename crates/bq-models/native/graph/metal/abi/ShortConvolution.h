@@ -2,11 +2,7 @@
 
 // Static taps are F32 [channels][taps], the last weighing the row itself; dynamic taps bf16
 // [rows][heads][taps], tap k weighing the input k rows back. State rows are bf16, oldest first.
-#ifdef __METAL_VERSION__
 #include <metal_stdlib>
-#else
-#include <stdint.h>
-#endif
 
 #include "metal/abi/ExecutionGeometry.h"
 

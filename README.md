@@ -1,14 +1,14 @@
 # BQEngine
 
-BQEngine 是面向 Apple Silicon 的本地推理库和 CLI。Rust 负责宿主接口、请求管理、分词、约束、协议和媒体处理。项目保留直接调度 Metal 的 Rust 单流实现，并内置从 Splash 1.9.3 移植的扩展计算图和批处理代码。构建和运行都不需要外部 Splash、MLX 或 Python。
+BQEngine 是面向 Apple Silicon 的本地推理库和 CLI。单流和批处理两条路径均由 Rust 加载权重、管理缓存和调度 Metal。GPU 继续运行内置的 Metal 着色器。构建和运行都不需要外部 Splash、MLX 或 Python。
 
-**当前为 `1.0.0-dev`。** V1.0 开发版已接入并发 API、九个模型变体、GGUF 和 Safetensors、草稿匹配、结构化输出、工具参数和多模态输入。新版 `Engine` 的 [Qwen4 XL](docs/qwen4-v1.md) 和 [Inkling-2-Mini IQ1_S](docs/inkling-v1.md) 均已与 Splash 1.9.3 做单请求和四路并发对照，Qwen4 另含 llama.cpp v1.2.0 数据。正式版待逐场景性能与质量验收。
+**当前为 `1.0.0-dev`。** V1.0 开发版已接入并发 API、九个模型变体、GGUF 和 Safetensors、草稿匹配、结构化输出、工具参数和多模态输入。[Rust 迁移对照](docs/rust-port-v1.md)比较同一台 Mac 上迁移前后的推理速度和确认 token。此前的 [Qwen4 XL](docs/qwen4-v1.md) 和 [Inkling-2-Mini IQ1_S](docs/inkling-v1.md) 报告保留了与 Splash 1.9.3 的单请求及四路并发对照，Qwen4 另含 llama.cpp v1.2.0 数据。正式版待逐场景性能与质量验收。
 
 [开发版接入指南](docs/v1-engine.md) · [Rust 示例](crates/bq-engine/examples/stream.rs) · [技术方案](docs/BQEngine-技术方案-v1.0.md) · [任务与实测](docs/task.md) · [内置源码及许可](THIRD_PARTY_NOTICES.md)
 
 ## 特性说明
 
-- **双执行路径与零外部依赖**：保留直接调度 Metal 的 Rust 单流路径（`bqengine run`），并内置从 Splash 1.9.3 移植的扩展计算图与批处理实现（`bqengine request` / `bq_engine::Engine`）。构建与运行均不依赖外部 Splash、MLX 或 Python。
+- **两种执行路径**　`bqengine run` 保留单流接口。`bqengine request` 和 `bq_engine::Engine` 使用从 Splash 1.9.3 移植的批处理计算图。两条路径均可在同一进程中直接调用。
 - **多模型与多量化格式**：支持九个模型变体以及 GGUF v3、Safetensors 权重格式，覆盖 F32、F16、BF16、Q2_0、Q4_0、Q8_0、Q4_K、Q5_K、Q6_K、IQ1_S、IQ2_XXS、IQ2_XS、IQ2_S、IQ3_XXS、IQ4_NL、IQ4_XS、NVFP4 等矩阵类型。
 - **并发、流式与协议 API**：提供并发请求、流式输出、多模态输入、结构化输出与工具参数支持，内置 `responses` 等协议校验与张量布局检查（`describe`）。
 - **投机解码与分块 Metal 内核**：支持 DFlash2 草稿匹配；在满足 macOS 26 及以上、Metal 4 与 Apple9 双元素矩阵布局条件时，可为 Inkling-2-Mini 与 Qwen4-35B-A3B 启用分块 Metal 内核（支持 `auto` / `tiled` / `standard` 切换）。

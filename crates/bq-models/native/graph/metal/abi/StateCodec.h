@@ -1,11 +1,7 @@
 #pragma once
 
 // Parameter layouts shared by host dispatch code and Metal kernels.
-#ifdef __METAL_VERSION__
 #include <metal_stdlib>
-#else
-#include <stdint.h>
-#endif
 
 // Values that share one bf16 scale, the block's largest magnitude over 127 (ops::StateCodec).
 #define SPLASH_STATE_CODEC_BLOCK 32u

@@ -1,10 +1,6 @@
 #pragma once
 
-#ifdef __METAL_VERSION__
 #include <metal_stdlib>
-#else
-#include <stdint.h>
-#endif
 
 // The word counts of the 16 x 16 tiles; FITQ 1.0 section 6.1 names the codes on disk.
 enum TrellisCode : uint32_t {

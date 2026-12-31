@@ -32,15 +32,24 @@ fn main() -> anyhow::Result<()> {
         "all" => Verification::All,
         _ => anyhow::bail!("invalid verification policy"),
     };
-    match args.next().as_deref() {
-        None => cfg.ple = Residency::Stream { bytes: 32 << 20 },
-        Some("--no-ple") => cfg.ple = Residency::Auto,
-        Some(_) => anyhow::bail!("unexpected argument"),
-    }
-    ensure!(args.next().is_none(), "unexpected argument");
+    cfg.ple = Residency::Stream { bytes: 32 << 20 };
     cfg.kv = Kv::Bf16;
     cfg.exact_cached_states = true;
     cfg.activations = Activations::Off;
+    for flag in args {
+        match flag.as_str() {
+            "--no-ple" => cfg.ple = Residency::Auto,
+            "--compact-states" => cfg.exact_cached_states = false,
+            "--bf16-state" => cfg.bf16_state = true,
+            "--kv-int8" => cfg.kv = Kv::Int8,
+            "--kv-nvfp4" => cfg.kv = Kv::Nvfp4,
+            "--force-spill" => {
+                cfg.disk_bytes = 2 << 30;
+                cfg.force_spill = true;
+            }
+            other => anyhow::bail!("unexpected benchmark flag {other}"),
+        }
+    }
     cfg.files.language_only = true;
     let lanes = cfg.lanes as usize;
     let engine = Engine::open(cfg)?;

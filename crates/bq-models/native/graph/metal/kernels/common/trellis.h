@@ -2,11 +2,7 @@
 
 #include "metal/abi/Trellis.h"
 
-#ifdef __METAL_VERSION__
 #define TRELLIS_CONSTANT constant constexpr
-#else
-#define TRELLIS_CONSTANT inline constexpr
-#endif
 
 // Independent implementation of FITQ 1.0 sections 6.1-6.3. Phase constants and
 // code parameters from Morrowmake, Copyright 2026, CC BY 4.0:
@@ -94,7 +90,6 @@ inline constexpr float trellis_centre(uint32_t code) {
                                               : code == TrellisT5 ? 114.5f : 112.5f;
 }
 
-#ifdef __METAL_VERSION__
 using namespace metal;
 
 // Half does not hold the centre 32347/256 of codes up to T3: the tiles subtract 126, and their
@@ -108,5 +103,3 @@ inline half4 trellis_half4(uint bytes, half centre) {
   const auto odd = as_type<half2>(((bytes >> 7) & 0x01fe01feu) | 0x60006000u);
   return half4(even, odd).xzyw - (512.0h + centre);
 }
-
-#endif

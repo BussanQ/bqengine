@@ -3,11 +3,7 @@
 // A decode lane's verify block as a tree: row 0 is the anchor, every other row a
 // proposal that follows its parent, and a parent comes before its children.
 #include "metal/abi/ExecutionGeometry.h"
-#ifdef __METAL_VERSION__
 #include <metal_stdlib>
-#else
-#include <stdint.h>
-#endif
 
 // The anchor's parent.
 #define SPLASH_TREE_ROOT 0xffffu

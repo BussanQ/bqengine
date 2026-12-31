@@ -2,11 +2,7 @@
 
 // Parameter layouts shared by host dispatch code and Metal kernels.
 #include "metal/abi/DraftAttention.h"
-#ifdef __METAL_VERSION__
 #include <metal_stdlib>
-#else
-#include <stdint.h>
-#endif
 
 // Rotary pairs per table row; a target geometry that rotates others reads tables of its own.
 #define SPLASH_TARGET_ROPE_PAIRS 32u

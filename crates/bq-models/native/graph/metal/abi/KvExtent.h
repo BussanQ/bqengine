@@ -2,11 +2,7 @@
 
 // KV pages live in extents of equally many pages, which kernels reach only through a request's table entries. An
 // extent's index plane follows every layer's K/V region.
-#ifdef __METAL_VERSION__
 #include <metal_stdlib>
-#else
-#include <stdint.h>
-#endif
 
 #include "metal/abi/ExecutionGeometry.h"
 
