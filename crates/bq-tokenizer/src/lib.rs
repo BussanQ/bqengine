@@ -367,6 +367,8 @@ mod tests {
 }
 
 mod codec;
+mod prompt;
 mod template;
 pub use codec::Codec;
+pub use prompt::{OpenTurn, PromptStats};
 pub use template::Rendered;

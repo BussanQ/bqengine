@@ -21,7 +21,7 @@ default-members = ["crates/bq-cli"]
 resolver = "2"
 
 [workspace.package]
-version = "1.0.0-dev"
+version = "1.0.1"
 edition = "2021"
 publish = false
 

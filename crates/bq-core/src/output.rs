@@ -60,6 +60,14 @@ pub enum Event {
         text: String,
         reasoning: String,
     },
+    /// A streamed preview. Only ToolCall contains validated arguments.
+    ToolStart {
+        id: String,
+        name: String,
+    },
+    ToolArguments {
+        delta: String,
+    },
     ToolCall {
         call: ToolCall,
     },
@@ -103,6 +111,9 @@ impl Collector {
                 self.id = Some(*id);
             }
             Event::Progress { .. } => {}
+            Event::ToolStart { .. } | Event::ToolArguments { .. } => {
+                ensure!(self.id.is_some(), "tool preview before start");
+            }
             Event::Delta {
                 ids,
                 text,
@@ -158,6 +169,17 @@ pub struct Status {
     pub cancelled: u64,
     pub failed: u64,
     pub timeouts: u64,
+    #[serde(default)]
+    pub suspensions: u64,
+    #[serde(default)]
+    pub resumptions: u64,
+    #[serde(default)]
+    pub replayed_tokens: u64,
+    /// CPU tokenization reuse, independent of device-side cache hits.
+    #[serde(default)]
+    pub tokenizer_prefix_tokens: u64,
+    #[serde(default)]
+    pub reused_turn_tokens: u64,
     pub cache_hits: u64,
     pub reused_tokens: u64,
     pub reused_disk_tokens: u64,

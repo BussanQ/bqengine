@@ -10,9 +10,36 @@ use crate::{
 };
 use anyhow::Result;
 use sha2::{Digest, Sha256};
-use std::collections::{HashSet, VecDeque};
+use std::{
+    collections::{HashSet, VecDeque},
+    time::{Duration, Instant},
+};
+
+// A deferred write only refers to the RAM entry. Eviction, reuse or a
+// newer checkpoint can discard the write without pinning any KV pages.
+const MIN_WRITE: usize = 2048;
+const WRITE_DELAY: Duration = Duration::from_secs(10);
+#[derive(Clone, Copy)]
+struct Deferred {
+    head: bool,
+    owner: u64,
+    due: Instant,
+}
+impl Deferred {
+    fn eligible(self, now: Instant, active: &[Lane]) -> bool {
+        now >= self.due && !active.iter().any(|l| l.job().id == self.owner)
+    }
+}
+fn write_policy(persistent: bool, head: bool, len: usize) -> (bool, bool) {
+    (
+        persistent && (head || len >= MIN_WRITE),
+        !persistent && len >= MIN_WRITE,
+    )
+}
 
 struct Entry {
+    backed: bool,
+    pending: Option<Deferred>,
     key: [u8; 32],
     len: usize,
     state: Snapshot,
@@ -22,6 +49,7 @@ struct Entry {
 pub(super) struct Cache {
     entries: VecDeque<Entry>,
     pub disk: Option<Disk>,
+    persist_pending: bool,
 }
 
 fn digest(r: &Request, end: usize) -> [u8; 32] {
@@ -137,7 +165,7 @@ impl Cache {
             r.waiter = None;
         }
         for l in active {
-            if !l.ready() || l.decoding() || l.job().priority > r.job.priority {
+            if !l.ready() || l.replaying || l.decoding() || l.req.priority.tier > r.priority.tier {
                 continue;
             }
             let shared = common(&l.req, r);
@@ -170,7 +198,11 @@ impl Cache {
         false
     }
     pub fn restore(&mut self, gpu: &Gpu, r: &Request, state: &mut State) -> Result<(usize, usize)> {
-        let max = mark(r);
+        let max = if r.job.prompt.len() > r.input {
+            (r.prefill_end() - 1) / PAGE * PAGE
+        } else {
+            mark(r)
+        };
         let mut keys = std::collections::HashMap::new();
         let mut hit = None;
         let mut best = 0;
@@ -206,6 +238,8 @@ impl Cache {
                     }
                     state.restore(gpu, &snapshot)?;
                     self.entries.push_back(Entry {
+                        backed: true,
+                        pending: None,
                         key,
                         len: end,
                         state: snapshot,
@@ -215,7 +249,13 @@ impl Cache {
                 }
             }
         }
-        if let Some(entry) = memory {
+        if let Some(mut entry) = memory {
+            if let Some(write) = &mut entry.pending {
+                write.owner = r.job.id;
+                if !self.disk.as_ref().is_some_and(Disk::persistent) {
+                    write.due = Instant::now() + WRITE_DELAY;
+                }
+            }
             state.restore(gpu, &entry.state)?;
             self.entries.push_back(entry);
         }
@@ -226,15 +266,147 @@ impl Cache {
         if self.entries.iter().any(|e| e.key == key) {
             return;
         }
-        if let Some(t) = &mut self.disk {
-            t.save(&key, len, &state);
+        let mut pending = None;
+        if let Some(tier) = &self.disk {
+            let head = r.job.head as usize / PAGE * PAGE == len;
+            let (now, defer) = write_policy(tier.persistent(), head, len);
+            if now || defer {
+                // Keep only the newest short extension of a live chain.
+                // A system head remains a restore point in its own right.
+                for e in self.entries.iter_mut().rev() {
+                    if e.pending.is_some_and(|d| d.owner == r.job.id && !d.head) && e.len < len {
+                        if len - e.len < MIN_WRITE {
+                            e.pending = None;
+                        }
+                        break;
+                    }
+                }
+                pending = Some(Deferred {
+                    head: head && now,
+                    owner: r.job.id,
+                    due: if now {
+                        Instant::now()
+                    } else {
+                        Instant::now() + WRITE_DELAY
+                    },
+                });
+            }
         }
+        self.persist_pending |= pending.is_some();
         self.entries.push_back(Entry {
+            backed: false,
+            pending,
             key,
             len,
             state,
             following: None,
         });
+    }
+
+    // Parent selection requires the same sealed pages, not just a matching
+    // length or salt. Independently evaluated prefixes can round differently.
+    fn parent(&self, at: usize) -> Option<(usize, [u8; 32])> {
+        let disk = self.disk.as_ref()?;
+        let child = &self.entries[at];
+        self.entries
+            .iter()
+            .filter(|e| {
+                e.backed
+                    && e.len < child.len
+                    && e.state
+                        .pages
+                        .iter()
+                        .zip(&child.state.pages)
+                        .all(|(a, b)| a.base.address() == b.base.address())
+                    && disk.tracked(e.len, &e.key)
+            })
+            .max_by_key(|e| e.len)
+            .map(|e| (e.len, e.key))
+    }
+
+    fn schedule(&mut self, active: &[Lane], flush: bool) -> bool {
+        let Some(tier) = &self.disk else {
+            return false;
+        };
+        if tier.writing() {
+            return false;
+        }
+        let persistent = tier.persistent();
+        let now = Instant::now();
+        for at in 0..self.entries.len() {
+            let e = &self.entries[at];
+            let Some(write) = e.pending else {
+                continue;
+            };
+            if !persistent
+                && (!write.eligible(now, active)
+                    || active.iter().any(|l| {
+                        let index = e.len / PAGE - 1;
+                        l.state.pages.get(index).is_some_and(|p| {
+                            p.base.address() == e.state.pages[index].base.address()
+                        })
+                    }))
+            {
+                continue;
+            }
+            let parent = self.parent(at);
+            if persistent && !flush && !write.head && e.len - parent.map_or(0, |p| p.0) < MIN_WRITE
+            {
+                continue;
+            }
+            let e = &mut self.entries[at];
+            e.pending = None;
+            let disk = self.disk.as_mut().unwrap();
+            disk.save(&e.key, e.len, &e.state, parent);
+            e.backed = disk.tracked(e.len, &e.key);
+            return true;
+        }
+        false
+    }
+
+    pub fn persist_ready(&mut self) {
+        if self.persist_pending
+            && self
+                .disk
+                .as_ref()
+                .is_some_and(|d| d.persistent() && !d.writing())
+        {
+            self.persist_pending = self.schedule(&[], false);
+        }
+    }
+    pub fn finish(&mut self) -> Result<()> {
+        self.pump(true)?;
+        if self.disk.as_ref().is_some_and(Disk::persistent) {
+            while self.schedule(&[], true) {
+                self.pump(true)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Optional copies yield to requests waiting for a resource.
+    pub fn write_ahead(&mut self, gpu: &Gpu, active: &[Lane], pressure: bool) {
+        if self
+            .disk
+            .as_ref()
+            .is_none_or(|tier| tier.persistent() || tier.writing())
+        {
+            return;
+        }
+        let growth = active
+            .iter()
+            .map(|l| {
+                l.growth(if l.decoding() {
+                    crate::state::VERIFY
+                } else {
+                    CHUNK.min(l.prefill_end - l.pos)
+                })
+            })
+            .sum::<usize>();
+        let free = gpu.memory.budget.saturating_sub(gpu.memory.used.get());
+        if pressure || free < growth.saturating_mul(2).max(gpu.memory.budget / 32) {
+            self.schedule(active, false);
+        }
     }
     /// A full final prompt page can share the previously published KV
     /// even though the last rows were evaluated again to obtain logits.
@@ -336,6 +508,7 @@ impl Cache {
     pub fn trim(&mut self, limit: usize) {
         if limit == 0 {
             self.entries.clear();
+            self.persist_pending = false;
         } else {
             let (keep, _) = self.recent(limit);
             self.entries.drain(..self.entries.len() - keep);
@@ -357,6 +530,22 @@ mod tests {
     use crate::{descriptor::Layout, Image, Job};
     use bq_core::Family;
     #[test]
+    fn temporary_writeback_is_delayed_and_skips_short_turns() {
+        assert_eq!(write_policy(false, true, 2047), (false, false));
+        assert_eq!(write_policy(false, false, 2048), (false, true));
+        assert_eq!(write_policy(true, false, 2047), (false, false));
+        assert_eq!(write_policy(true, true, 32), (true, false));
+        assert_eq!(write_policy(true, false, 2048), (true, false));
+        let now = Instant::now();
+        let d = Deferred {
+            head: false,
+            owner: 1,
+            due: now + WRITE_DELAY,
+        };
+        assert!(!d.eligible(now + Duration::from_millis(9999), &[]));
+        assert!(d.eligible(now + Duration::from_secs(10), &[]));
+    }
+    #[test]
     #[ignore = "requires a Metal 4 GPU"]
     fn warning_keeps_the_newest_shared_pages_within_budget() -> Result<()> {
         let gpu = Gpu::new(1 << 30)?;
@@ -364,6 +553,8 @@ mod tests {
         let base = gpu.alloc(4096)?;
         for key in 0..4u8 {
             cache.entries.push_back(Entry {
+                backed: false,
+                pending: None,
                 key: [key; 32],
                 len: PAGE,
                 state: Snapshot {

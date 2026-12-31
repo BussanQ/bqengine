@@ -1,8 +1,9 @@
 //! Lossless streaming across partial UTF-8 pieces, reasoning frames, and stop
 //! strings split across verified batches. Never turn a rejected draft into text.
+use crate::calls::Calls;
 use crate::{Event, Family, FinishReason, Input, Request};
 use anyhow::{ensure, Result};
-use bq_sampling::{Answer, Constraint};
+use bq_sampling::Constraint;
 use bq_tokenizer::Codec;
 
 #[derive(Default)]
@@ -97,6 +98,7 @@ enum Channel {
     Think,
     Header,
     Between,
+    Call,
 }
 
 struct Frames {
@@ -104,11 +106,39 @@ struct Frames {
     channel: Channel,
     header: Vec<u8>,
     chat: bool,
+    tools: bool,
 }
 impl Frames {
     fn push(&mut self, bytes: &[u8]) -> Result<Option<Channel>> {
         if !self.chat {
             return Ok(Some(Channel::Text));
+        }
+        if self.channel == Channel::Call {
+            let close = match self.family {
+                Family::Inkling => bytes == b"<|end_message|>",
+                Family::Muse => bytes == b"<|eom|>",
+                Family::Nemo => bytes == b"[TOOL_CALLS]",
+                _ => bytes == b"</tool_call>",
+            };
+            if close {
+                self.channel = if self.family == Family::Nemo {
+                    Channel::Call
+                } else if matches!(self.family, Family::Inkling | Family::Muse) {
+                    Channel::Between
+                } else {
+                    Channel::Text
+                };
+                return Ok(None);
+            }
+            return Ok(Some(Channel::Call));
+        }
+        if self.tools
+            && ((matches!(self.family, Family::Flint) || self.family.is_qwen())
+                && bytes == b"<tool_call>"
+                || self.family == Family::Nemo && bytes == b"[TOOL_CALLS]")
+        {
+            self.channel = Channel::Call;
+            return Ok(None);
         }
         let next = match self.family {
             Family::Inkling => match bytes {
@@ -117,6 +147,11 @@ impl Frames {
                     Some(Channel::Header)
                 }
                 b"<|content_thinking|>" => Some(Channel::Think),
+                b"<|content_invoke_tool_json|>"
+                    if self.tools && self.channel == Channel::Header =>
+                {
+                    Some(Channel::Call)
+                }
                 b"<|content_text|>"
                 | b"<|content_tool_error|>"
                 | b"<|content_invoke_tool_text|>" => Some(Channel::Text),
@@ -133,6 +168,12 @@ impl Frames {
                     let name = std::str::from_utf8(&self.header)?;
                     Some(if name.ends_with("to=self") {
                         Channel::Think
+                    } else if self.tools
+                        && name.contains("to=")
+                        && !name.ends_with("to=user")
+                        && !name.ends_with("to=commentary")
+                    {
+                        Channel::Call
                     } else {
                         Channel::Text
                     })
@@ -173,8 +214,10 @@ pub(crate) struct Decoder {
     stop_ids: Vec<u32>,
     thinking: Stop,
     json: String,
+    calls: Calls,
     pub tokens: u32,
     pub reasoning_tokens: u32,
+    omit_thinking: bool,
     pub matched: bool,
 }
 
@@ -185,7 +228,7 @@ impl Decoder {
         thinking: bool,
         constraint: Option<Constraint>,
     ) -> Self {
-        let chat = matches!(r.input, Input::Chat(_)) && constraint.is_none();
+        let chat = matches!(r.input, Input::Chat(_));
         let channel = if thinking {
             Channel::Think
         } else if chat && family == Family::Muse {
@@ -199,6 +242,7 @@ impl Decoder {
                 channel,
                 header: vec![],
                 chat,
+                tools: !r.tools.is_empty(),
             },
             stop: Stop {
                 patterns: r.stop.clone(),
@@ -210,13 +254,15 @@ impl Decoder {
                 ..Default::default()
             },
             json: String::new(),
+            calls: Calls::new(r),
             tokens: 0,
             reasoning_tokens: 0,
+            omit_thinking: r.omit_thinking,
             matched: false,
             constraint,
         }
     }
-    pub fn tokens(&mut self, ids: &[u32], codec: &Codec) -> Result<Vec<Event>> {
+    pub fn tokens(&mut self, request_id: u64, ids: &[u32], codec: &Codec) -> Result<Vec<Event>> {
         let mut events = Vec::new();
         if self.matched || ids.is_empty() {
             return Ok(events);
@@ -246,17 +292,37 @@ impl Decoder {
             if previous != self.frames.channel && matches!(previous, Channel::Text | Channel::Think)
             {
                 text += &self.stop.push(&[], true);
-                reasoning += &self.thinking.push(&[], true);
+                if !self.omit_thinking {
+                    reasoning += &self.thinking.push(&[], true);
+                }
                 events.push(Event::Delta {
                     ids: std::mem::take(&mut confirmed),
                     text: std::mem::take(&mut text),
                     reasoning: std::mem::take(&mut reasoning),
                 });
             }
+            if previous == Channel::Call && channel.is_none() {
+                self.calls.end(
+                    request_id,
+                    self.frames.family,
+                    &self.frames.header,
+                    &mut events,
+                )?;
+            }
             match channel {
+                Some(Channel::Call) => self.calls.push(
+                    request_id,
+                    self.frames.family,
+                    &self.frames.header,
+                    bytes,
+                    &mut events,
+                )?,
                 Some(Channel::Think) => {
                     self.reasoning_tokens += 1;
-                    reasoning += &self.thinking.push(bytes, false);
+                    let delta = self.thinking.push(bytes, false);
+                    if !self.omit_thinking {
+                        reasoning += &delta;
+                    }
                 }
                 Some(Channel::Text) => {
                     text += &self.stop.push(bytes, false);
@@ -268,11 +334,13 @@ impl Decoder {
                 break;
             }
         }
-        if let Some(c) = &self.constraint {
-            self.json += &text;
-            if c.tools() {
-                text.clear();
+        if self.constraint.as_ref().is_some_and(Constraint::needs_json) {
+            for event in &events {
+                if let Event::Delta { text, .. } = event {
+                    self.json += text;
+                }
             }
+            self.json += &text;
         }
         if !confirmed.is_empty() || !text.is_empty() || !reasoning.is_empty() {
             events.push(Event::Delta {
@@ -290,27 +358,36 @@ impl Decoder {
         reason: &mut FinishReason,
     ) -> Result<(Vec<Event>, Option<String>)> {
         let mut events = vec![];
-        let mut text = self.stop.push(&[], true);
-        let reasoning = self.thinking.push(&[], true);
+        let text = self.stop.push(&[], true);
+        let reasoning = if self.omit_thinking {
+            String::new()
+        } else {
+            self.thinking.push(&[], true)
+        };
         if *reason != FinishReason::Cancelled && self.matched {
             *reason = FinishReason::Stop;
         }
-        if let Some(matcher) = &mut self.constraint {
-            self.json += &text;
-            if matcher.tools() {
-                text.clear();
+        if *reason != FinishReason::Cancelled {
+            if self.frames.channel == Channel::Call && *reason != FinishReason::Length {
+                ensure!(
+                    matches!(self.frames.family, Family::Nemo | Family::Muse),
+                    "incomplete tool call"
+                );
+                self.calls
+                    .end(id, self.frames.family, &self.frames.header, &mut events)?;
             }
-            if *reason != FinishReason::Cancelled {
-                match matcher.finish(id, &self.json) {
-                    Ok(Answer::Json) => {}
-                    Ok(Answer::Text(value)) => text = value,
-                    Ok(Answer::Call(call)) => {
-                        *reason = FinishReason::ToolCalls;
-                        events.push(Event::ToolCall { call });
-                    }
-                    // A hard token limit may cut a value. No partial call is executable.
-                    Err(_) if *reason == FinishReason::Length => {}
-                    Err(e) => return Err(e),
+            let called = self.calls.count > 0;
+            if *reason != FinishReason::Length {
+                if let Some(matcher) = &mut self.constraint {
+                    self.json += &text;
+                    matcher.finish(&self.json, called)?;
+                }
+                ensure!(
+                    !self.calls.required() || called,
+                    "missing required tool call"
+                );
+                if called {
+                    *reason = FinishReason::ToolCalls;
                 }
             }
         }
@@ -361,6 +438,7 @@ mod tests {
             family: Family::Muse,
             channel: Channel::Header,
             chat: true,
+            tools: false,
             header: vec![],
         };
         for tag in [" to", "=self", "<|message|>"] {

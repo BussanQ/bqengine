@@ -113,11 +113,12 @@ fn random<const N: usize>() -> Result<[u8; N]> {
 fn sealed(n: usize) -> usize {
     n + n.div_ceil(CHUNK) * EXTRA
 }
-fn size(g: Geometry, at: usize) -> usize {
-    let sliding = (at / PAGE).min(g.history().div_ceil(PAGE));
+fn size(g: Geometry, at: usize, base: usize) -> usize {
+    let added = (at - base) / PAGE;
+    let sliding = added.min(g.history().div_ceil(PAGE));
     sealed(g.cached())
         + sealed(g.draft_window)
-        + at / PAGE * sealed(g.base_bytes())
+        + added * sealed(g.base_bytes())
         + sliding * sealed(g.window)
 }
 struct Payload {
@@ -160,10 +161,10 @@ impl Payload {
         Ok(data)
     }
 }
-fn buffers(s: &Snapshot, g: Geometry) -> VecDeque<Payload> {
-    let mut v = VecDeque::with_capacity(s.pages.len() + 35);
+fn buffers(s: &Snapshot, g: Geometry, base: usize) -> VecDeque<Payload> {
+    let mut v = VecDeque::with_capacity(s.pages.len() - base / PAGE + 35);
     v.extend([Payload::plain(&s.cell), Payload::plain(&s.window)]);
-    for page in &s.pages {
+    for page in &s.pages[base / PAGE..] {
         v.push_back(Payload {
             buffer: page.base.clone(),
             cold: page.cold.clone(),
@@ -180,11 +181,77 @@ fn aad(key: &Key, i: usize) -> [u8; 40] {
     a
 }
 
+type Parent = (usize, Key);
+fn names(n: usize, auth: &Key, base: Option<Parent>) -> String {
+    use std::fmt::Write;
+    let mut name = String::new();
+    for (end, key) in std::iter::once((n, *auth)).chain(base) {
+        if !name.is_empty() {
+            name.push('-');
+        }
+        write!(name, "{end}-").unwrap();
+        for b in key {
+            write!(name, "{b:02x}").unwrap();
+        }
+    }
+    format!("{name}.{EXT}")
+}
+fn parse_record(path: &Path, maximum: usize) -> Option<(usize, Key, Option<Parent>)> {
+    let mut parts = path.file_stem()?.to_str()?.split('-');
+    let mut next = || -> Option<Parent> {
+        let n = parts.next()?.parse::<usize>().ok()?;
+        let s = parts.next()?;
+        if n == 0 || n > maximum || !n.is_multiple_of(PAGE) || s.len() != 64 || !s.is_ascii() {
+            return None;
+        }
+        let mut auth = [0; 32];
+        for (i, b) in auth.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+        }
+        Some((n, auth))
+    };
+    let (end, auth) = next()?;
+    let parent = next();
+    if parent.is_some_and(|(n, _)| n >= end)
+        || path.file_name()?.to_str()? != names(end, &auth, parent)
+    {
+        return None;
+    }
+    Some((end, auth, parent))
+}
+
 #[derive(Clone)]
 struct Record {
+    auth: Key,
+    parent: Option<Parent>,
     path: PathBuf,
     end: usize,
     bytes: u64,
+}
+impl Record {
+    fn block(&self) -> Parent {
+        (self.end, self.auth)
+    }
+    fn base(&self) -> usize {
+        self.parent.map_or(0, |p| p.0)
+    }
+    // Legacy roots keep their original AAD. A new delta also binds the
+    // exact parent reference. A renamed file must fail authentication.
+    fn binding(&self, key: &Key) -> Key {
+        let Some((n, parent)) = self.parent else {
+            return self.auth;
+        };
+        mac(
+            key,
+            &[
+                b"delta".as_slice(),
+                &self.auth,
+                &(n as u64).to_le_bytes(),
+                &parent,
+            ]
+            .concat(),
+        )
+    }
 }
 struct WriteBack {
     record: Record,
@@ -227,13 +294,20 @@ fn store(
     Ok(())
 }
 
-fn load(record: &Record, gpu: &Gpu, g: Geometry, key: &Key, auth: &Key) -> Result<Snapshot> {
+fn load(
+    record: &Record,
+    gpu: &Gpu,
+    g: Geometry,
+    key: &Key,
+    auth: &Key,
+    mut pages: Vec<Page>,
+) -> Result<Snapshot> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&record.path)?;
     ensure!(
-        file.metadata()?.len() == size(g, record.end) as u64,
+        file.metadata()?.len() == size(g, record.end, record.base()) as u64,
         "invalid cache record length"
     );
     let mut file = BufReader::new(file);
@@ -262,8 +336,9 @@ fn load(record: &Record, gpu: &Gpu, g: Geometry, key: &Key, auth: &Key) -> Resul
     let window = gpu.alloc(g.draft_window)?;
     restore(&cell)?;
     restore(&window)?;
-    let mut pages = Vec::with_capacity(record.end / PAGE);
-    for i in 0..record.end / PAGE {
+    ensure!(pages.len() == record.base() / PAGE, "invalid parent extent");
+    pages.reserve(record.end / PAGE - pages.len());
+    for i in pages.len()..record.end / PAGE {
         let page = Page::new(gpu, g, i >= record.end.saturating_sub(g.history()) / PAGE)?;
         restore(&page.base)?;
         if let Some(w) = &page.window {
@@ -369,27 +444,21 @@ impl Disk {
             if !entry.file_type()?.is_file() || path.extension().is_none_or(|e| e != EXT) {
                 continue;
             }
-            let Some((n, k)) = path
-                .file_stem()
-                .and_then(|v| v.to_str())
-                .and_then(|v| v.split_once('-'))
-            else {
+            let Some((end, auth, parent)) = parse_record(&path, g.model.maximum as usize) else {
                 continue;
             };
-            let Ok(end) = n.parse::<usize>() else {
-                continue;
-            };
-            if k.len() != 64
-                || !k.bytes().all(|c| c.is_ascii_hexdigit())
-                || end == 0
-                || end % PAGE != 0
-                || end > g.model.maximum as usize
-            {
-                continue;
-            }
             let meta = entry.metadata()?;
             let bytes = meta.len();
-            files.push((meta.modified()?, Record { path, end, bytes }));
+            files.push((
+                meta.modified()?,
+                Record {
+                    path,
+                    end,
+                    bytes,
+                    auth,
+                    parent,
+                },
+            ));
             used += bytes;
         }
         files.sort_by_key(|f| f.0);
@@ -418,20 +487,28 @@ impl Disk {
         }))
     }
 
-    fn path(&self, end: usize, auth: &Key) -> PathBuf {
-        let mut name = format!("{end}-");
-        use std::fmt::Write;
-        for b in auth {
-            write!(&mut name, "{b:02x}").unwrap();
+    pub fn tracked(&self, end: usize, key: &Key) -> bool {
+        let id = (end, mac(&self.names, key));
+        self.records.iter().any(|r| r.block() == id)
+            || self.writes.iter().any(|w| w.record.block() == id)
+    }
+    fn discard(&mut self, index: usize) -> Result<()> {
+        let r = &self.records[index];
+        if let Err(e) = fs::remove_file(&r.path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e.into());
+            }
         }
-        self.root.join(format!("{name}.{EXT}"))
+        self.used = self.used.saturating_sub(r.bytes);
+        self.records.remove(index);
+        Ok(())
     }
 
     pub fn bytes(&self) -> u64 {
         self.used + self.journal.as_ref().map_or(0, |j| j.bytes())
     }
 
-    fn claim(&mut self, bytes: u64, extra: u64) -> Result<bool> {
+    fn claim(&mut self, bytes: u64, extra: u64, protect: Option<Parent>) -> Result<bool> {
         let limit = local_volume(&self.lock).map_or(self.limit, |(total, available)| {
             let pending = self.writes.iter().map(|w| w.record.bytes).sum();
             disk_limit(self.limit, self.bytes(), pending, total, available)
@@ -447,16 +524,21 @@ impl Disk {
             return Ok(false);
         }
         while limit.saturating_sub(self.bytes()) < extra {
-            let Some(r) = self.records.pop_front() else {
+            // Evict a leaf. An outstanding or retained child still
+            // needs its parent, including while the child is being queued.
+            let parents = protect
+                .into_iter()
+                .chain(self.records.iter().filter_map(|r| r.parent))
+                .chain(self.writes.iter().filter_map(|w| w.record.parent))
+                .collect::<std::collections::HashSet<_>>();
+            let Some(index) = self
+                .records
+                .iter()
+                .position(|r| !parents.contains(&r.block()))
+            else {
                 return Ok(false);
             };
-            if let Err(e) = fs::remove_file(&r.path) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    self.records.push_front(r);
-                    return Err(e.into());
-                }
-            }
-            self.used = self.used.saturating_sub(r.bytes);
+            self.discard(index)?;
         }
         if self.per_day > 0 {
             let mut ledger = NamedTempFile::new_in(&self.root)?;
@@ -472,53 +554,78 @@ impl Disk {
             .clone()
             .context("model has no sparse KV store")?;
         let bytes = self.geometry.spill_bytes();
-        if !self.claim(bytes, journal.extra())? {
+        if !self.claim(bytes, journal.extra(), None)? {
             self.pump(true)?;
             ensure!(
-                self.claim(bytes, journal.extra())?,
+                self.claim(bytes, journal.extra(), None)?,
                 "insufficient SSD quota for active KV history"
             );
         }
         journal.write(gpu, source)
     }
 
+    pub fn persistent(&self) -> bool {
+        self._tmp.is_none()
+    }
+    pub fn writing(&self) -> bool {
+        !self.writes.is_empty()
+    }
+
     /// Prefix writes are optional. A full or failing volume must not
     /// terminate unrelated in-flight generations. Report a write failure
     /// at close. Mandatory active-history writes still fail their lane.
-    pub fn save(&mut self, key: &Key, end: usize, snapshot: &Snapshot) {
+    pub fn save(&mut self, key: &Key, end: usize, snapshot: &Snapshot, base: Option<(usize, Key)>) {
         if self.write_error.is_none() {
-            self.write_error = self.queue(key, end, snapshot).err();
+            self.write_error = self.queue(key, end, snapshot, base).err();
         }
     }
     pub fn write_result(&mut self) -> Result<()> {
         self.write_error.take().map_or(Ok(()), Err)
     }
-    fn queue(&mut self, key: &Key, end: usize, snapshot: &Snapshot) -> Result<()> {
+    fn queue(
+        &mut self,
+        key: &Key,
+        end: usize,
+        snapshot: &Snapshot,
+        base: Option<(usize, Key)>,
+    ) -> Result<()> {
         // A full queue simply leaves the snapshot in the memory tier.
         if self.writes.len() >= 4 {
             return Ok(());
         }
+        if self.tracked(end, key) {
+            return Ok(());
+        }
         let auth = mac(&self.names, key);
-        let path = self.path(end, &auth);
-        if path.exists() || self.writes.iter().any(|p| p.record.path == path) {
+        let parent = base
+            .filter(|(n, k)| *n < end && self.tracked(*n, k))
+            .map(|(n, k)| (n, mac(&self.names, &k)));
+        let inherited = parent.map_or(0, |p| p.0);
+        let path = self.root.join(names(end, &auth, parent));
+        let bytes = size(self.geometry, end, inherited) as u64;
+        if !self.claim(bytes, bytes, parent)? {
             return Ok(());
         }
-        let bytes = size(self.geometry, end) as u64;
-        if !self.claim(bytes, bytes)? {
-            return Ok(());
-        }
+        let record = Record {
+            path,
+            end,
+            bytes,
+            auth,
+            parent,
+        };
+        let auth = record.binding(&self.names);
         let (tx, rx) = mpsc::sync_channel(3);
         let secret = self.secret;
-        let dst = path.clone();
+        let dst = record.path.clone();
         let task = thread::Builder::new()
             .name("bq-prefix-write".into())
             .spawn(move || store(&dst, auth, secret, bytes, rx))?;
         self.used += bytes;
         self.writes.push_back(WriteBack {
-            record: Record { path, end, bytes },
+            record,
             tx: Some(tx),
             task,
-            data: buffers(snapshot, self.geometry),
+            data: buffers(snapshot, self.geometry, inherited),
             pending: None,
             offset: 0,
         });
@@ -596,7 +703,7 @@ impl Disk {
                 continue;
             }
             let hash = digest(r.end);
-            if self.path(r.end, &mac(&self.names, &hash)) == r.path {
+            if mac(&self.names, &hash) == r.auth {
                 found = Some((r.end, hash));
                 len = r.end;
                 if len == max {
@@ -608,22 +715,66 @@ impl Disk {
     }
 
     pub fn read(&mut self, gpu: &Gpu, end: usize, key: &Key) -> Option<Snapshot> {
-        let auth = mac(&self.names, key);
-        let path = self.path(end, &auth);
-        let i = self.records.iter().position(|r| r.path == path)?;
-        let r = self.records.remove(i)?;
-        match load(&r, gpu, self.geometry, &self.secret, &auth) {
-            Ok(snapshot) => {
-                self.records.push_back(r);
-                Some(snapshot)
+        let mut id = (end, mac(&self.names, key));
+        let mut chain = vec![];
+        loop {
+            let Some(r) = self.records.iter().find(|r| r.block() == id) else {
+                // A missing parent makes just this chain unusable.
+                self.drop_chain(id);
+                return None;
+            };
+            chain.push(r.clone());
+            let Some(parent) = r.parent else {
+                break;
+            };
+            id = parent;
+        }
+        let mut state: Option<Snapshot> = None;
+        for record in chain.into_iter().rev() {
+            let mut pages = state.take().map(|s| s.pages).unwrap_or_default();
+            let expired = record.end.saturating_sub(self.geometry.history()) / PAGE;
+            for page in pages.iter_mut().take(expired) {
+                page.window = None;
             }
-            Err(_) => {
-                // Authentication or length failure is a cache miss. Never
-                // install a partially decoded state in a running request.
-                if fs::remove_file(&r.path).is_ok() {
-                    self.used = self.used.saturating_sub(r.bytes);
-                }
-                None
+            let result = load(
+                &record,
+                gpu,
+                self.geometry,
+                &self.secret,
+                &record.binding(&self.names),
+                pages,
+            );
+            let Ok(snapshot) = result else {
+                self.drop_chain(record.block());
+                return None;
+            };
+            state = Some(snapshot);
+            let pos = self
+                .records
+                .iter()
+                .position(|r| r.block() == record.block())?;
+            self.records.remove(pos);
+            self.records.push_back(record);
+        }
+        state
+    }
+
+    fn drop_chain(&mut self, id: Parent) {
+        let mut invalid = std::collections::HashSet::from([id]);
+        let mut ordered = self
+            .records
+            .iter()
+            .map(|r| (r.block(), r.parent))
+            .collect::<Vec<_>>();
+        ordered.sort_unstable_by_key(|(block, _)| block.0);
+        for (block, base) in ordered {
+            if base.is_some_and(|id| invalid.contains(&id)) {
+                invalid.insert(block);
+            }
+        }
+        for i in (0..self.records.len()).rev() {
+            if invalid.contains(&self.records[i].block()) {
+                let _ = self.discard(i);
             }
         }
     }
@@ -647,6 +798,25 @@ impl Drop for Disk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn prefix_links_are_strictly_shorter_and_keep_legacy_names() {
+        let key = [4; 32];
+        let parent = (2048, [3; 32]);
+        let legacy = names(4096, &key, None);
+        let delta = names(4096, &key, Some(parent));
+        assert_eq!(
+            parse_record(Path::new(&legacy), 4096),
+            Some((4096, key, None))
+        );
+        assert_eq!(
+            parse_record(Path::new(&delta), 4096),
+            Some((4096, key, Some(parent)))
+        );
+        assert!(parse_record(Path::new(&names(2048, &key, Some(parent))), 4096).is_none());
+        assert!(parse_record(Path::new(&delta), 2048).is_none());
+        assert!(parse_record(Path::new("1-a.bqkv2"), 4096).is_none());
+    }
+
     #[test]
     fn volume_reserves_real_and_pending_bytes() {
         const G: u64 = 1 << 30;

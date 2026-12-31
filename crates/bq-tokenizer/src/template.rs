@@ -1,8 +1,6 @@
 use super::Codec;
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use bq_core::{
-    Family, Input, MediaKind, Message, Part, ReasoningEffort, Request, Role, ToolChoice,
-};
+use bq_core::{Family, Input, MediaKind, Message, Part, ReasoningEffort, Request, Role};
 use minijinja::{
     value::{Kwargs, Serde, Value as Jinja},
     Environment, Error, ErrorKind,
@@ -22,6 +20,8 @@ pub(crate) struct Template {
     env: Environment<'static>,
     vars: Value,
     has_template: bool,
+    inline_tools: bool,
+    named_tools: bool,
 }
 
 struct Output(Vec<u8>);
@@ -120,11 +120,30 @@ fn effort(family: Family, eff: ReasoningEffort) -> &'static str {
     }
 }
 
-fn messages(input: &[Message], family: Family, instruction: Option<&str>) -> Result<Vec<Value>> {
+fn messages(input: &[Message], family: Family, r: &Request, inline: bool) -> Result<Vec<Value>> {
     let mut messages = Vec::new();
     let mut names = HashMap::new();
     let mut system = vec![];
-    for m in input {
+    let mut later = r
+        .tool_declarations
+        .iter()
+        .filter_map(|(at, tools)| Some(((*at)?, tools)))
+        .peekable();
+    for (index, m) in input.iter().enumerate() {
+        let declaration = later.next_if(|(at, _)| *at == index);
+        if let Some((_, tools)) = declaration {
+            if inline {
+                messages.push(json!({"role":"system","tools":tools}));
+            }
+        }
+        if matches!(m.role, Role::System | Role::Developer)
+            && m.parts
+                .iter()
+                .all(|p| matches!(p,Part::Text(t) if t.is_empty()))
+            && (declaration.is_some() || (messages.is_empty() && !r.tool_declarations.is_empty()))
+        {
+            continue;
+        }
         let mut content = vec![];
         let mut reasoning = String::new();
         let mut calls = vec![];
@@ -195,9 +214,6 @@ fn messages(input: &[Message], family: Family, instruction: Option<&str>) -> Res
         }
         messages.push(item);
     }
-    if let Some(text) = instruction {
-        system.push(text.into());
-    }
     if !system.is_empty() {
         messages.insert(0, json!({"role":"system","content":system.join("\n\n")}));
     }
@@ -243,13 +259,47 @@ impl Template {
         } else {
             source.filter(|s| !s.trim().is_empty())
         };
+        let mut inline_tools = false;
         if let Some(s) = source {
             ensure!(s.len() <= 2 << 20, "chat template too large");
             // The Transformers generation extension records spans for training.
             let tags = regex::Regex::new(r"\{%(-?)\s*(?:end)?generation\s*(-?)%\}")?;
-            let src = tags.replace_all(s, "{#$1 $2#}").into_owned();
+            let mut src = tags.replace_all(s, "{#$1 $2#}").into_owned();
+            // Inkling emits declarations as independent system frames. Use
+            // its own formatting macro for declarations inside the history.
+            if family == Family::Inkling && src.contains(">tool_declare<") {
+                let each = "{%- for message in messages -%}";
+                if let (Some(a), Some(b), Some(i)) = (
+                    src.find("{%- if tools -%}"),
+                    src.find("{%- set state = namespace(effort_emitted"),
+                    src.find(each),
+                ) {
+                    if a < b && b < i {
+                        let body = &src[a..b];
+                        let declaration=format!("{{%- if message.tools -%}}{{%- with tools = message.tools -%}}{body}{{%- endwith -%}}{{%- continue -%}}{{%- endif -%}}");
+                        src.insert_str(i + each.len(), &declaration);
+                        inline_tools = true;
+                    }
+                }
+            }
             env.add_template_owned("chat", src)
                 .context("parsing model chat template")?;
+        }
+        let named = config["chat_template"]["tool_use"].as_str().or_else(|| {
+            config["chat_template"]
+                .as_array()?
+                .iter()
+                .find(|t| t["name"] == "tool_use")?["template"]
+                .as_str()
+        });
+        if let Some(source) = named {
+            ensure!(source.len() <= 2 << 20, "tool template too large");
+            let tags = regex::Regex::new(r"\{%(-?)\s*(?:end)?generation\s*(-?)%\}")?;
+            env.add_template_owned(
+                "tool_use",
+                tags.replace_all(source, "{#$1 $2#}").into_owned(),
+            )
+            .context("parsing tool template")?;
         }
         let mut vars = json!({});
         for (k, v) in config
@@ -266,6 +316,8 @@ impl Template {
             env,
             vars,
             has_template: source.is_some(),
+            inline_tools,
+            named_tools: named.is_some(),
         })
     }
 
@@ -274,34 +326,54 @@ impl Template {
         family: Family,
         r: &Request,
         chat: &[Message],
-        instruction: Option<&str>,
+        prompts: Option<&crate::prompt::Prompts>,
     ) -> Result<String> {
         ensure!(
             self.has_template,
             "this tokenizer needs a local chat_template.jinja for chat requests"
         );
-        let msgs = messages(chat, family, instruction)?;
+        let named = self.named_tools && !r.tools.is_empty();
+        let inline = self.inline_tools && !named;
         let mut args = self.vars.clone();
-        args["messages"] = msgs.into();
+        let mut client = Value::Object(r.chat_template_kwargs.clone());
+        client["messages"] = messages(chat, family, r, inline)?.into();
+        if let Some(keep) = r.preserve_thinking {
+            args["preserve_thinking"] = keep.into();
+        }
         args["add_generation_prompt"] = true.into();
-        if r.uses_tools() {
-            args["tools"] = r
-                .tools
-                .iter()
-                .filter(|t| !matches!(&r.tool_choice,ToolChoice::Named(n) if &t.name!=n))
-                .map(|t| json!({"type":"function","function":t}))
-                .collect::<Vec<_>>()
-                .into();
+        if !r.tools.is_empty() {
+            let mut declared = serde_json::Map::new();
+            for (at, tools) in &r.tool_declarations {
+                if inline && at.is_some() {
+                    continue;
+                }
+                for tool in tools {
+                    let name = tool["function"]["name"].as_str().context("unnamed tool")?;
+                    declared.insert(name.into(), tool.clone());
+                }
+            }
+            let tools: Vec<_> = if r.tool_declarations.is_empty() {
+                r.tools
+                    .iter()
+                    .map(|t| json!({"type":"function","function":t}))
+                    .collect()
+            } else {
+                declared.into_values().collect()
+            };
+            if !tools.is_empty() {
+                client["tools"] = tools.into();
+            }
         }
-        if let Some(schema) = &r.json_schema {
-            args["response_format"] =
-                json!({"type":"json_schema","json_schema":{"name":"response","schema":schema}});
+        if let Some(format) = &r.response_format {
+            client["response_format"] = format.clone();
         }
-        let selected = if r.constrained() {
-            Some(ReasoningEffort::None)
-        } else {
-            r.reasoning_effort
-        };
+        if let Some(p) = prompts {
+            p.quote(&mut client);
+        }
+        args.as_object_mut()
+            .unwrap()
+            .append(client.as_object_mut().unwrap());
+        let selected = r.reasoning_effort;
         let mut alternatives = vec![selected.map(|e| effort(family, e))];
         match selected {
             Some(ReasoningEffort::None) => alternatives.push(Some("off")),
@@ -311,7 +383,9 @@ impl Template {
             Some(ReasoningEffort::Max) => alternatives.extend([Some("xhigh"), Some("high")]),
             _ => {}
         }
-        let template = self.env.get_template("chat")?;
+        let template = self
+            .env
+            .get_template(if named { "tool_use" } else { "chat" })?;
         let mut failure = None;
         for name in alternatives {
             if let Some(e) = name {
@@ -332,58 +406,64 @@ impl Template {
 }
 
 impl Codec {
+    pub fn set_chat_template(&mut self, source: &str) -> Result<()> {
+        ensure!(
+            !source.trim().is_empty() && source.len() <= 2 << 20,
+            "invalid chat template size"
+        );
+        let tags = regex::Regex::new(r"\{%(-?)\s*(?:end)?generation\s*(-?)%\}")?;
+        self.template
+            .env
+            .add_template_owned("chat", tags.replace_all(source, "{#$1 $2#}").into_owned())
+            .context("parsing custom chat template")?;
+        self.clear_prompt_cache();
+        self.template.has_template = true;
+        self.template.inline_tools = false;
+        self.template.named_tools = false;
+        Ok(())
+    }
     /// Templates see structured media placeholders. Their pixels are attached
     /// separately, so they can never be interpreted as template expressions.
-    pub fn render(&self, r: &Request, instruction: Option<&str>) -> Result<Rendered> {
+    pub fn render(&self, r: &Request) -> Result<Rendered> {
+        Ok(self.render_turn(r)?.0)
+    }
+    pub fn render_turn(&self, r: &Request) -> Result<(Rendered, Option<crate::OpenTurn>)> {
         let chat = match &r.input {
             Input::Text(s) => {
-                return Ok(Rendered {
-                    ids: self.prompt(s)?,
-                    head: 0,
-                    tail: 0,
-                    thinking: false,
-                })
+                return Ok((
+                    Rendered {
+                        ids: self.prompt(s)?,
+                        head: 0,
+                        tail: 0,
+                        thinking: false,
+                    },
+                    None,
+                ))
             }
             Input::Tokens(ids) => {
-                return Ok(Rendered {
-                    ids: ids.clone(),
-                    head: 0,
-                    tail: 0,
-                    thinking: false,
-                })
+                return Ok((
+                    Rendered {
+                        ids: ids.clone(),
+                        head: 0,
+                        tail: 0,
+                        thinking: false,
+                    },
+                    None,
+                ))
             }
             Input::Chat(messages) => messages,
         };
-        let mut s = self.template.render(self.family, r, chat, instruction)?;
-        if r.constrained() {
-            // Constraint masks begin at the first generated token. Put any
-            // required assistant framing in the prompt before starting JSON.
-            if self.family.is_qwen() && s.trim_end().ends_with("<think>") {
-                s.push_str("</think>\n\n");
-            }
-            match self.family {
-                Family::Inkling if !s.ends_with("<|content_text|>") => {
-                    s.push_str("<|message_model|><|content_text|>");
-                }
-                Family::Muse if !s.ends_with("<|message|>") => {
-                    if !s.ends_with("<|start|>assistant") {
-                        s.push_str("<|start|>assistant");
-                    }
-                    s.push_str(" to=user<|message|>");
-                }
-                _ => {}
-            }
-        }
-        let thinking = !r.constrained()
-            && [
-                "<think>",
-                "[THINK]",
-                "<|message_model|><|content_thinking|>",
-                "<|start|>assistant to=self<|message|>",
-            ]
-            .iter()
-            .any(|t| s.trim_end().ends_with(t));
-        let ids = self.encode(&s)?;
+        let s = self
+            .template
+            .render(self.family, r, chat, Some(&self.prompts))?;
+        let thinking = [
+            "<think>",
+            "[THINK]",
+            "<|message_model|><|content_thinking|>",
+            "<|start|>assistant to=self<|message|>",
+        ]
+        .iter()
+        .any(|t| s.trim_end().ends_with(t));
         let (user, boundary) = match self.family {
             Family::Inkling => ("<|message_user|>", "<|end_message|>"),
             Family::Flint => ("<|user|>", "<|assistant|>"),
@@ -391,6 +471,7 @@ impl Codec {
             Family::Muse => ("<|start|>user", "<|eot|>"),
             _ => ("<|im_start|>user", "<|im_end|>"),
         };
+        let ids = self.prompts.encode(self, &s, &r.cache_salt, boundary)?;
         let marker = self.encode(user)?;
         let head = if marker.is_empty() {
             0
@@ -404,12 +485,16 @@ impl Codec {
             .and_then(|v| ids.iter().rposition(|&i| i == v))
             .map(|i| ids.len() - i - 1)
             .unwrap_or(0);
-        Ok(Rendered {
-            head: head.min(ids.len() - tail),
-            tail,
-            thinking,
-            ids,
-        })
+        let turn = self.prompts.open(self, &s, &ids, &r.cache_salt);
+        Ok((
+            Rendered {
+                head: head.min(ids.len() - tail),
+                tail,
+                thinking,
+                ids,
+            },
+            turn,
+        ))
     }
 }
 
@@ -448,6 +533,51 @@ mod tests {
             tpl.render(Family::Qwen4, &r, &msgs, None).unwrap(),
             "system=a\n\nb|user=x|assistant={\"city\": \"杭州\"}|tool=22|high"
         );
+    }
+    #[test]
+    fn preserve_thinking_is_decided_by_template() {
+        let source = r#"{{mode}}{% for m in messages %}[{% if preserve_thinking or loop.last %}{{m.reasoning_content|default('')}}{% endif %}]{% endfor %}"#;
+        let tpl = Template::new(Family::Inkling, Some(source), &json!({})).unwrap();
+        let trace = |s: &str| Message {
+            role: Role::Assistant,
+            parts: vec![Part::Reasoning(s.into()), Part::Text("reply".into())],
+        };
+        let msgs = vec![
+            Message::user("hi"),
+            trace("old"),
+            Message::user("again"),
+            trace("current"),
+        ];
+        let mut r = Request::chat(msgs.clone());
+        r.chat_template_kwargs.insert("mode".into(), "test".into());
+        r.preserve_thinking = Some(false);
+        assert_eq!(
+            tpl.render(Family::Inkling, &r, &msgs, None).unwrap(),
+            "test[][][][current]"
+        );
+        r.preserve_thinking = Some(true);
+        assert_eq!(
+            tpl.render(Family::Inkling, &r, &msgs, None).unwrap(),
+            "test[][old][][current]"
+        );
+    }
+    #[test]
+    fn tool_template_selected_only_with_tools() {
+        let config = json!({"chat_template":[{"name":"default","template":"chat"},{"name":"tool_use","template":"using {{tools[0].function.name}}"}]});
+        let tpl = Template::new(Family::Qwen4, Some("chat"), &config).unwrap();
+        let mut r = Request::user("hi");
+        let render = |r: &Request| {
+            tpl.render(Family::Qwen4, r, &[Message::user("hi")], None)
+                .unwrap()
+        };
+        assert_eq!(render(&r), "chat");
+        r.tools.push(bq_core::Tool {
+            name: "lookup".to_string(),
+            description: String::new(),
+            parameters: json!({}),
+            strict: false,
+        });
+        assert_eq!(render(&r), "using lookup");
     }
     #[test]
     fn local_mistral_template() {

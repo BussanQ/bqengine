@@ -161,7 +161,8 @@ fn tiktoken(path: &Path, config: &Value) -> Result<Tokenizer> {
 pub struct Codec {
     pub family: Family,
     pub(crate) template: Template,
-    tokenizer: Tokenizer,
+    pub(crate) tokenizer: Tokenizer,
+    pub(crate) prompts: crate::prompt::Prompts,
     pieces: Vec<Vec<u8>>,
     control: HashSet<u32>,
     stops: Vec<u32>,
@@ -354,7 +355,10 @@ impl Codec {
             cfg["eos_token"] = tokenizer.id_to_token(eos).unwrap().into();
         }
         let template = Template::new(family, source, &cfg)?;
+        let prompts =
+            crate::prompt::Prompts::new(added.into_iter().map(|(i, t)| (i, t.content)), family)?;
         Ok(Self {
+            prompts,
             family,
             template,
             tokenizer,

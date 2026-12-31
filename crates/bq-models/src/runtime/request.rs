@@ -13,7 +13,30 @@ use anyhow::{ensure, Context, Result};
 use std::time::{Duration, Instant};
 const NONE: u32 = u32::MAX;
 
+// Only the CPU decoding state and the optional vision embeddings survive
+// suspension. The KV pages, speculative work and reply capture are released.
+// job.prompt already contains the selected IDs, including the pending anchor.
+struct Continuation {
+    images: Vec<crate::gpu::Buf>,
+    grammar: Vec<u32>,
+    masks: Vec<u32>,
+    forced: Vec<u32>,
+    penalties: Option<Vec<u32>>,
+    thinking: Option<Thinking>,
+    lookup: Lookup,
+    emitted: usize,
+    drafted: u32,
+    accepted: u32,
+    cycles: u32,
+    dedup: usize,
+    progress: usize,
+}
+
 pub(super) struct Request {
+    pub priority: super::scheduler::Priority,
+    pub resources: super::scheduler::Wait,
+    resume: Option<Box<Continuation>>,
+    pub blocked_by: Option<u64>,
     pub job: Job,
     pub input: usize,
     pub deadline: Option<Instant>,
@@ -53,7 +76,7 @@ impl Request {
         }
         .validate()?;
         ensure!(
-            !job.constrained || (!job.ignore_eos && job.thinking_end.is_empty()),
+            !job.constrained || !job.ignore_eos,
             "invalid grammar settings"
         );
         ensure!(
@@ -83,15 +106,37 @@ impl Request {
             None
         };
         Ok(Self {
+            priority: super::scheduler::Priority::new(job.priority),
+            resources: Default::default(),
             job,
             input,
             deadline,
             enqueued,
             waiter: None,
+            resume: None,
+            blocked_by: None,
             cancelled: None,
         })
     }
 
+    pub fn resuming(&self) -> bool {
+        self.resume.is_some()
+    }
+    pub fn prefill_end(&self) -> usize {
+        self.input.max(self.job.prompt.len() - 1)
+    }
+    pub fn cancelled_signal(&self, reason: u8) -> Signal {
+        let mut signal = self.signal(SignalKind::Done);
+        signal.reason = reason;
+        if let Some(r) = &self.resume {
+            signal.count = r.emitted as u32;
+            signal.drafted = r.drafted;
+            signal.accepted = r.accepted;
+            signal.cycles = r.cycles;
+            signal.deduplicated = r.dedup as u32;
+        }
+        signal
+    }
     pub fn expired(&self) -> bool {
         self.deadline.is_some_and(|end| Instant::now() >= end)
     }
@@ -152,12 +197,11 @@ impl Thinking {
             self.end = 0;
         } else if self.left > 0 {
             self.left -= 1;
-        } else {
-            ensure!(
-                j.thinking_end.get(self.end) == Some(&id),
-                "thinking budget exceeded"
-            );
+        } else if j.thinking_end.get(self.end) == Some(&id) {
             self.end += 1;
+        } else {
+            // A token mask may still be finishing a UTF-8 character.
+            ensure!(j.constrained && self.end == 0, "thinking budget exceeded");
         }
         Ok(true)
     }
@@ -196,6 +240,10 @@ impl PromptSpace {
 }
 
 pub(super) struct Lane {
+    pub spill: bool,
+    pub prefill_end: usize,
+    pub replaying: bool,
+    pub progress: usize,
     pub req: Request,
     pub state: State,
     pub images: Vec<crate::gpu::Buf>,
@@ -222,11 +270,19 @@ pub(super) struct Lane {
 }
 
 impl Lane {
-    pub fn new(req: Request, state: State, pos: usize) -> Self {
-        let marks = super::cache::boundaries(&req, pos);
+    pub fn new(mut req: Request, state: State, pos: usize) -> Self {
+        let prefill_end = req.prefill_end();
+        let replaying = req.job.prompt.len() > req.input;
+        let marks = if replaying {
+            Default::default()
+        } else {
+            super::cache::boundaries(&req, pos)
+        };
+        let resume = req.resume.take();
+        req.blocked_by = None;
         let j = &req.job;
         let mut penalties = None;
-        if j.repetition != 1. || j.frequency != 0. || j.presence != 0. {
+        if resume.is_none() && (j.repetition != 1. || j.frequency != 0. || j.presence != 0.) {
             let mut counts = vec![0u32; state.geom.model.vocab];
             if j.repetition != 1. {
                 for &id in &j.prompt {
@@ -236,7 +292,11 @@ impl Lane {
             penalties = Some(counts);
         }
         let thinking = Thinking::new(j);
-        Self {
+        let mut lane = Self {
+            prefill_end,
+            replaying,
+            spill: state.through > crate::state::cold::DENSE,
+            progress: pos,
             req,
             state,
             images: vec![],
@@ -260,7 +320,46 @@ impl Lane {
             error: None,
             penalties,
             thinking,
+        };
+        if let Some(saved) = resume {
+            lane.images = saved.images;
+            lane.grammar = saved.grammar;
+            lane.masks = saved.masks;
+            lane.forced = saved.forced;
+            lane.penalties = saved.penalties;
+            lane.thinking = saved.thinking;
+            lane.lookup = saved.lookup;
+            lane.emitted = saved.emitted;
+            lane.drafted = saved.drafted;
+            lane.accepted = saved.accepted;
+            lane.cycles = saved.cycles;
+            lane.dedup = saved.dedup;
+            lane.progress = saved.progress;
         }
+        lane
+    }
+
+    pub fn suspend(mut self, leader: u64) -> (Request, State) {
+        debug_assert!(self.ready());
+        self.state.retire();
+        self.req.blocked_by = Some(leader);
+        self.req.waiter = None;
+        self.req.resume = Some(Box::new(Continuation {
+            images: self.images,
+            grammar: self.grammar,
+            masks: self.masks,
+            forced: self.forced,
+            penalties: self.penalties,
+            thinking: self.thinking,
+            lookup: self.lookup,
+            emitted: self.emitted,
+            drafted: self.drafted,
+            accepted: self.accepted,
+            cycles: self.cycles,
+            dedup: self.dedup,
+            progress: self.progress,
+        }));
+        (self.req, self.state)
     }
 
     pub fn growth(&self, rows: usize) -> usize {
@@ -292,7 +391,7 @@ impl Lane {
         )
     }
     pub fn boundary(&self) -> usize {
-        self.marks.front().copied().unwrap_or(self.req.input)
+        self.marks.front().copied().unwrap_or(self.prefill_end)
     }
 
     pub fn job(&self) -> &Job {
@@ -302,7 +401,7 @@ impl Lane {
         self.req.input + self.job().max_tokens as usize - self.pos
     }
     pub fn decoding(&self) -> bool {
-        self.pos >= self.req.input
+        self.pos >= self.prefill_end
     }
     pub fn ready(&self) -> bool {
         self.awaiting == 0
@@ -349,12 +448,13 @@ impl Lane {
         };
         if let Some(t) = self.thinking {
             if t.open {
+                policy.strict = j.strict_thinking;
                 policy.cutoff = Some(Cutoff {
                     row: t.left,
                     end: &j.thinking_end[t.end..],
-                    waits: false,
+                    waits: j.constrained && t.end == 0,
                 });
-                if !j.thinking_start.is_empty() {
+                if j.strict_thinking || !j.thinking_start.is_empty() {
                     policy.close = *j.thinking_end.last().unwrap();
                     policy.also_ends = j.also_ends;
                 }
@@ -514,6 +614,26 @@ impl Lane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thinking_cutoff_waits_only_for_the_first_admissible_token() {
+        let job = Job {
+            thinking_end: vec![10, 11],
+            also_ends: 12,
+            constrained: true,
+            ..Job::default()
+        };
+        let mut t = Thinking::new(&job).unwrap();
+        assert!(t.advance(&job, 9).unwrap());
+        assert!(t.advance(&job, 10).unwrap());
+        assert!(t.advance(&job, 9).is_err());
+        assert!(!t.advance(&job, 11).unwrap());
+        let job = Job {
+            constrained: false,
+            ..job
+        };
+        assert!(Thinking::new(&job).unwrap().advance(&job, 9).is_err());
+    }
 
     #[test]
     fn reclaiming_a_large_entry_preserves_the_next_checkpoint_boundary() {

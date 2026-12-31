@@ -2,9 +2,9 @@
 
 BQEngine 是面向 Apple Silicon 的本地推理库和 CLI。单流和批处理两条路径均由 Rust 加载权重、管理缓存和调度 Metal。GPU 继续运行内置的 Metal 着色器。构建和运行都不需要外部 Splash、MLX 或 Python。
 
-**当前为 `1.0.0-dev`。** V1.0 开发版已接入并发 API、九个模型变体、GGUF 和 Safetensors、草稿匹配、结构化输出、工具参数和多模态输入。[Rust 迁移对照](docs/rust-port-v1.md)比较同一台 Mac 上迁移前后的推理速度和确认 token。此前的 [Qwen4 XL](docs/qwen4-v1.md) 和 [Inkling-2-Mini IQ1_S](docs/inkling-v1.md) 报告保留了与 Splash 1.9.3 的单请求及四路并发对照，Qwen4 另含 llama.cpp v1.2.0 数据。正式版待逐场景性能与质量验收。
+**当前为 `1.0.1`。** 已接入并发 API、九个模型变体、GGUF 和 Safetensors、草稿匹配、结构化输出、工具参数和多模态输入。[Rust 迁移对照](docs/rust-port-v1.md)比较同一台 Mac 上迁移前后的推理速度和确认 token。此前的 [Qwen4 XL](docs/qwen4-v1.md) 和 [Inkling-2-Mini IQ1_S](docs/inkling-v1.md) 报告保留了与 Splash 1.9.3 的单请求及四路并发对照，Qwen4 另含 llama.cpp v1.2.0 数据。正式版待逐场景性能与质量验收。
 
-[开发版接入指南](docs/v1-engine.md) · [Rust 示例](crates/bq-engine/examples/stream.rs) · [技术方案](docs/BQEngine-技术方案-v1.0.md) · [任务与实测](docs/task.md) · [内置源码及许可](THIRD_PARTY_NOTICES.md)
+[接入指南](docs/v1-engine.md) · [Rust 示例](crates/bq-engine/examples/stream.rs) · [技术方案](docs/BQEngine-技术方案-v1.0.md) · [任务与实测](docs/task.md) · [内置源码及许可](THIRD_PARTY_NOTICES.md)
 
 ## 特性说明
 

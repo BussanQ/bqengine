@@ -162,7 +162,13 @@ impl Budget {
         });
         (neural, ahead)
     }
-    pub fn choose(&self, active: &[Lane], ids: &[usize], chains: &[Chain]) -> (usize, usize, f32) {
+    pub fn choose(
+        &self,
+        active: &[Lane],
+        ids: &[usize],
+        chains: &[Chain],
+        cycle_bound_ms: f64,
+    ) -> (usize, usize, f32) {
         let width = ids.len();
         let block = |cap| {
             chains
@@ -236,59 +242,19 @@ impl Budget {
         let Some(basis) = self.costs.basis(width) else {
             return (block(8), 8, 0.);
         };
-        let mut held = vec![1; width];
-        let mut expected = width as f64;
-        let mut cap = 8;
-        let mut best = (width, cap);
-        let mut narrow_rate = None;
-        let mut passes = ids
+        let history: Vec<_> = ids
             .iter()
             .map(|&id| active[id].pos as f64 / 1000.)
-            .sum::<f64>();
-        let mut rate = expected / (basis.price(width, cap) + self.history.ms * passes);
-        for rows in width + 1..=(width * VERIFY).min(basis.limit()) {
-            let Some((i, &chance)) = curves
-                .iter()
-                .enumerate()
-                .filter_map(|(i, c)| Some((i, c.get(held[i] - 1)?)))
-                .max_by(|(ia, a), (ib, b)| {
-                    a.total_cmp(b)
-                        .then_with(|| held[*ib].cmp(&held[*ia]))
-                        .then_with(|| ib.cmp(ia))
-                })
-            else {
-                break;
-            };
-            held[i] += 1;
-            if held[i] == 9 {
-                cap = 16;
-                passes += active[ids[i]].pos as f64 / 1000.;
-            }
-            expected += f64::from(chance.clamp(0., 1.));
-            let speed = expected / (basis.price(rows, cap) + self.history.ms * passes);
-            if width == 1 && rows == 8 {
-                narrow_rate = Some(speed);
-            }
-            if speed > rate {
-                best = (rows, cap);
-                rate = speed;
-            }
-        }
-        if let Some(narrow) = narrow_rate {
-            // One narrow verification pass covers eight rows. The rates
-            // are predictions from the previous tree and measured timings.
-            // Prefer a full pass over a marginal change in predicted rate
-            // on an unconstrained greedy lane. A short tree never reaches
-            // eight rows, so it cannot be extended past its actual depth.
-            if !chains[0].forced
-                && !active[ids[0]].job().constrained
-                && !active[ids[0]].policy().samples()
-                && rate <= 1.05 * narrow
-            {
-                return (8, 8, 0.);
-            }
-        }
-        (best.0, best.1, 0.)
+            .collect();
+        let (rows, cap) = priced_rows(
+            &curves,
+            &history,
+            self.history.ms,
+            basis.limit(),
+            cycle_bound_ms,
+            |n, c| basis.price(n, c),
+        );
+        (rows, cap, 0.)
     }
 
     pub fn record(&mut self, cycle: Cycle) {
@@ -424,6 +390,51 @@ impl Budget {
     }
 }
 
+// Each additional row goes to the highest remaining marginal probability.
+// Account for the second pass over a lane's history as its ninth row is added.
+fn priced_rows(
+    curves: &[Vec<f32>],
+    history: &[f64],
+    price_per_pass: f64,
+    limit: usize,
+    cycle_bound_ms: f64,
+    price: impl Fn(usize, usize) -> f64,
+) -> (usize, usize) {
+    let width = curves.len();
+    let mut held = vec![1; width];
+    let mut expected = width as f64;
+    let mut cap = 8;
+    let mut best = (width, cap);
+    let mut passes = history.iter().sum::<f64>();
+    let mut rate = expected / (price(width, cap) + price_per_pass * passes);
+    for rows in width + 1..=limit.min(width * VERIFY).min(512) {
+        let Some((i, &chance)) = curves
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| Some((i, c.get(held[i] - 1)?)))
+            .max_by(|(ia, a), (ib, b)| {
+                a.total_cmp(b)
+                    .then_with(|| held[*ib].cmp(&held[*ia]))
+                    .then_with(|| ib.cmp(ia))
+            })
+        else {
+            break;
+        };
+        held[i] += 1;
+        if held[i] == 9 {
+            cap = 16;
+            passes += history[i];
+        }
+        expected += f64::from(chance.clamp(0., 1.));
+        let cost = price(rows, cap) + price_per_pass * passes;
+        let speed = expected / cost;
+        if cost <= cycle_bound_ms && speed > rate {
+            best = (rows, cap);
+            rate = speed;
+        }
+    }
+    best
+}
 fn sure(chances: &[f32], rows: usize) -> bool {
     chances
         .get(rows.max(2) - 2)
@@ -568,6 +579,22 @@ impl HistoryCost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn priced_rows_uses_best_rate_even_within_five_percent_and_obeys_latency_bound() {
+        let select = |bound, history_rate| {
+            priced_rows(&[vec![1.; 8]], &[1.], history_rate, 9, bound, |n, _| {
+                if n <= 8 {
+                    8.
+                } else {
+                    8.8
+                }
+            })
+        };
+        assert_eq!(select(500., 0.), (9, 16));
+        assert_eq!(select(8., 0.), (8, 8));
+        assert_eq!(select(500., 1.), (8, 8));
+        assert_eq!(select(1., 0.), (1, 8));
+    }
     #[test]
     fn ignore_forced_end_and_invalid_caps_when_fitting() {
         let mut fit = Fit::default();

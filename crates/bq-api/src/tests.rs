@@ -230,3 +230,229 @@ fn implicit_output_limit_respects_protocol_and_explicit_limits() {
     }
     assert!(parse(Protocol::Messages, &chat).is_err());
 }
+
+#[test]
+fn tool_policy_is_explicit_and_portable() {
+    for (protocol, mut body) in PROTOCOLS.into_iter().zip(fixtures()) {
+        body["tool_choice"] = Value::Null;
+        let parse = |body: &Value| Call::parse(protocol, body).map(|c| c.request);
+        let request = parse(&body).unwrap();
+        assert!(request.parallel_tool_calls && !request.constrained());
+        if protocol == Protocol::Chat {
+            body["tools"][0]["function"]["strict"] = true.into();
+        } else {
+            body["tools"][0]["strict"] = true.into();
+        }
+        assert!(parse(&body).unwrap().constrained());
+        if protocol == Protocol::Chat {
+            body["tools"][0]["function"]["strict"] = false.into();
+        } else {
+            body["tools"][0]["strict"] = false.into();
+        }
+        if protocol == Protocol::Messages {
+            body["tool_choice"] = json!({"type":"auto","disable_parallel_tool_use":true});
+        } else {
+            body["parallel_tool_calls"] = false.into();
+        }
+        let request = parse(&body).unwrap();
+        assert!(!request.parallel_tool_calls && request.constrained());
+        body["tool_choice"] = "none".into();
+        assert!(!parse(&body).unwrap().uses_tools());
+    }
+}
+
+#[test]
+fn sampling_profile_overrides_and_explicit_seed() {
+    let mut body = json!({"messages":[{"role":"user","content":"hi"}]});
+    let parse = |v: &Value, d: &Defaults| {
+        Call::parse_with(Protocol::Chat, v, d).map(|call| call.request.sampling)
+    };
+    let mut q = Defaults::for_family(Family::Qwen4);
+    let a = parse(&body, &q).unwrap();
+    assert_eq!((a.temperature, a.top_k, a.top_p), (1., 20, 0.95));
+    assert_ne!(parse(&body, &q).unwrap().seed, a.seed);
+    let ink = parse(&body, &Defaults::for_family(Family::Inkling)).unwrap();
+    assert_eq!((ink.temperature, ink.top_k, ink.top_p), (1., 0, 1.));
+    q.set_sampling("temperature=0.55").unwrap();
+    q.set_sampling("top_k=-1").unwrap();
+    assert!(q.set_sampling("seed=42").is_err());
+    body["seed"] = json!(-2);
+    let b = parse(&body, &q).unwrap();
+    assert_eq!((b.temperature, b.top_k, b.seed), (0.55, 0, u64::MAX - 1));
+    body["temperature"] = json!(0);
+    body["seed"] = json!(0);
+    let c = parse(&body, &q).unwrap();
+    assert_eq!((c.temperature, c.seed), (0., 0));
+    body["temperature"] = json!(0.00001);
+    body["seed"] = json!(-1);
+    assert_eq!(parse(&body, &q).unwrap().temperature, 0.01);
+    assert_ne!(
+        parse(&body, &q).unwrap().seed,
+        parse(&body, &q).unwrap().seed
+    );
+    body["seed"] = json!(2.25);
+    assert!(parse(&body, &q).is_err());
+    body["seed"] = json!(u64::MAX);
+    assert_eq!(parse(&body, &q).unwrap().seed, u64::MAX);
+    body["temperature"] = json!(2.01);
+    assert!(parse(&body, &q).is_err());
+}
+
+#[test]
+fn thinking_priority_history_and_display() {
+    let mut defaults = Defaults::for_family(Family::Inkling);
+    defaults.default_effort = Some(ReasoningEffort::Low);
+    defaults.strict = StrictThinking::Auto;
+    defaults.thinking_budget = Some(8);
+    let mut body = fixtures()[0].clone();
+    let parse =
+        |v: &Value, d: &Defaults| Call::parse_with(Protocol::Chat, v, d).map(|call| call.request);
+    let r = parse(&body, &defaults).unwrap();
+    assert!(r.strict_thinking && r.constrained());
+    assert_eq!(
+        (r.reasoning_effort, r.thinking_budget),
+        (Some(ReasoningEffort::Low), Some(8))
+    );
+    body["thinking_token_budget"] = json!(-1);
+    body["reasoning_effort"] = json!("high");
+    body["chat_template_kwargs"] =
+        json!({"preserve_thinking":true,"reasoning_effort":"medium","mode":"short"});
+    let r = parse(&body, &defaults).unwrap();
+    assert_eq!(r.preserve_thinking, Some(true));
+    assert_eq!(r.chat_template_kwargs["mode"], "short");
+    assert_eq!(
+        (r.reasoning_effort, r.thinking_budget),
+        (Some(ReasoningEffort::Medium), None)
+    );
+    defaults.effort = Some(ReasoningEffort::None);
+    assert_eq!(
+        parse(&body, &defaults).unwrap().reasoning_effort,
+        Some(ReasoningEffort::None)
+    );
+    body["thinking_token_budget"] = json!(0);
+    assert_eq!(parse(&body, &defaults).unwrap().thinking_budget, Some(0));
+    body["chat_template_kwargs"] = json!({"messages":[]});
+    assert!(parse(&body, &defaults).is_err());
+    defaults.effort = None;
+    let mut body = fixtures()[2].clone();
+    body["max_tokens"] = json!(2048);
+    let messages =
+        |v: &Value| Call::parse_with(Protocol::Messages, v, &defaults).map(|call| call.request);
+    assert_eq!(
+        messages(&body).unwrap().reasoning_effort,
+        Some(ReasoningEffort::None)
+    );
+    body["thinking"] = json!({"type":"enabled","budget_tokens":512,"display":"omitted"});
+    assert!(messages(&body).is_err());
+    body["thinking"]["budget_tokens"] = 1024.into();
+    body["context_management"] = json!({"edits":[{"type":"clear_thinking_20251015","keep":"all"}]});
+    let r = messages(&body).unwrap();
+    assert_eq!(
+        (r.preserve_thinking, r.thinking_budget, r.omit_thinking),
+        (Some(true), Some(1024), true)
+    );
+}
+
+#[test]
+fn incremental_tools_close_once_across_protocols() {
+    for p in [Protocol::Chat, Protocol::Responses, Protocol::Messages] {
+        for cut in [false, true] {
+            let mut enc = Encoder::new(p, "local", false);
+            let mut collector = Collector::default();
+            let mut events = vec![
+                Event::Start {
+                    id: 1,
+                    input_tokens: 5,
+                },
+                Event::ToolStart {
+                    id: "call_1_0".into(),
+                    name: "lookup".into(),
+                },
+            ];
+            let mut parts = vec![r#"{"city":""#, "杭", "州"];
+            if !cut {
+                parts.push("\"}");
+            }
+            events.extend(parts.iter().map(|s| Event::ToolArguments {
+                delta: s.to_string(),
+            }));
+            if !cut {
+                events.push(Event::ToolCall {
+                    call: ToolCall {
+                        id: "call_1_0".into(),
+                        name: "lookup".into(),
+                        arguments: json!({"city":"杭州"}),
+                    },
+                });
+            }
+            events.push(Event::Done {
+                reason: if cut {
+                    FinishReason::Length
+                } else {
+                    FinishReason::ToolCalls
+                },
+                usage: Usage::default(),
+                metrics: Metrics::default(),
+                stop_sequence: None,
+            });
+            let mut chunks = vec![];
+            for e in &events {
+                if let Some(reply) = collector.push(e).unwrap() {
+                    assert_eq!(reply.tool_calls.len(), usize::from(!cut));
+                }
+                let emitted = enc.push(e).unwrap();
+                if matches!(e, Event::ToolArguments { .. }) {
+                    assert_eq!(emitted.len(), 1);
+                }
+                chunks.extend(emitted);
+            }
+            let path = match p {
+                Protocol::Chat => "/choices/0/delta/tool_calls/0/function/arguments",
+                Protocol::Responses => "/delta",
+                Protocol::Messages => "/delta/partial_json",
+            };
+            let actual: String = chunks
+                .iter()
+                .filter_map(|row| row.pointer(path)?.as_str())
+                .collect();
+            assert_eq!(actual, parts.concat());
+            assert_eq!(serde_json::from_str::<Value>(&actual).is_ok(), !cut);
+            let count = |name: &str| chunks.iter().filter(|row| row["type"] == name).count();
+            if p == Protocol::Responses {
+                assert_eq!(count("response.output_item.done"), 1);
+                assert_eq!(
+                    count("response.function_call_arguments.done"),
+                    usize::from(!cut)
+                );
+                assert_eq!(
+                    chunks.last().unwrap()["response"]["output"][0]["arguments"],
+                    actual
+                );
+            } else if p == Protocol::Messages {
+                assert_eq!(count("content_block_start"), 1);
+                assert_eq!(count("content_block_stop"), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn tool_declarations_preserve_raw_fields_and_replace_across_messages() {
+    let initial = json!({"type":"function","function":{"name":"lookup"}});
+    let update = json!({"type":"function","function":{"name":"lookup","description":"Second","parameters":{"type":"object"},"strict":true}});
+    let mut request = json!({"tools":[initial],"messages":[
+        {"role":"developer","tools":[{"function":{"name":"weather"}}]},
+        {"role":"user","content":"question"},
+        {"role":"system","content":"new","tools":[update]},
+        {"role":"user","content":"continue"}
+    ]});
+    let r = Call::parse(Protocol::Chat, &request).unwrap().request;
+    assert_eq!(r.tools.len(), 2);
+    assert_eq!(r.tools[0].description, "Second");
+    assert!(r.tools[0].strict);
+    assert_eq!(r.tool_declarations[0], (None, vec![initial.clone()]));
+    assert_eq!(r.tool_declarations[1].1[0]["type"], "function");
+    assert_eq!(r.tool_declarations[2], (Some(2), vec![update.clone()]));
+    request["tools"] = json!([initial, update]);
+    assert!(Call::parse(Protocol::Chat, &request).is_err());
+}

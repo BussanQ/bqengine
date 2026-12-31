@@ -4,11 +4,15 @@
 //! The live matcher consumes only confirmed output. Speculative branches
 //! use private copies and cannot advance their siblings or the next round.
 use anyhow::{bail, ensure, Context, Result};
-use bq_core::{Request, ToolCall, ToolChoice};
+mod tools;
+use bq_core::{Request, Tool};
 use bq_tokenizer::Codec;
 use llguidance::{api::TopLevelGrammar, Matcher, ParserFactory};
-use serde_json::{json, Value};
-use std::sync::Arc;
+use serde_json::Value;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex, OnceLock},
+};
 use toktrie::{TokEnv, TokRxInfo, TokTrie, TokenizerEnv};
 
 struct Env {
@@ -33,7 +37,44 @@ impl TokenizerEnv for Env {
     }
 }
 
+const MAX_GRAMMARS: usize = 32;
+const MAX_SOURCE_BYTES: usize = 8 << 20;
+
+// A miss owns one slot. Same-key callers wait on that slot only. Neither
+// parser compilation nor deep cloning holds the vocabulary-wide lock.
+type Slot = Arc<OnceLock<Result<Mutex<Constraint>, String>>>;
+#[derive(Default)]
+struct GrammarCache {
+    entries: VecDeque<(Vec<u8>, Slot)>,
+    pending: HashMap<Vec<u8>, Slot>,
+    bytes: usize,
+}
+
+impl GrammarCache {
+    fn get(&mut self, key: &[u8]) -> Option<Slot> {
+        let at = self.entries.iter().position(|(source, _)| source == key)?;
+        let entry = self.entries.remove(at)?;
+        let constraint = Arc::clone(&entry.1);
+        self.entries.push_back(entry);
+        Some(constraint)
+    }
+
+    fn insert(&mut self, key: Vec<u8>, constraint: &Slot) {
+        if key.len() > MAX_SOURCE_BYTES {
+            return;
+        }
+        while self.entries.len() >= MAX_GRAMMARS || self.bytes + key.len() > MAX_SOURCE_BYTES {
+            let (old, _) = self.entries.pop_front().unwrap();
+            self.bytes -= old.len();
+        }
+        self.bytes += key.len();
+        self.entries.push_back((key, Arc::clone(constraint)));
+    }
+}
+
 pub struct Factory {
+    // Per vocabulary. Only pristine matchers enter the LRU.
+    cache: Mutex<GrammarCache>,
     parser: ParserFactory,
     vocab: usize,
 }
@@ -69,38 +110,95 @@ impl Factory {
     fn from_env(env: TokEnv) -> Result<Self> {
         let mut parser = ParserFactory::new_simple(&env)?;
         parser.set_stderr_log_level(0);
+        parser.limits_mut().step_max_items = 150_000;
         Ok(Self {
+            cache: Mutex::default(),
             parser,
             vocab: env.tok_trie().vocab_size(),
         })
     }
     pub fn start(&self, plan: Plan) -> Result<Constraint> {
-        let validator = jsonschema::validator_for(&plan.schema).context("invalid JSON schema")?;
+        self.compile(
+            serde_json::to_vec(&("json", &plan.schema))?,
+            TopLevelGrammar::from_json_schema(plan.schema.clone()),
+            Some(&plan.schema),
+        )
+    }
+
+    pub fn start_tools(&self, r: &Request, codec: &Codec, thinking: bool) -> Result<Constraint> {
+        let grammar = tools::grammar(r, codec, thinking)?;
+        let source = serde_json::to_vec(&("lark", &grammar, &r.json_schema))?;
+        self.compile(
+            source,
+            TopLevelGrammar::from_lark(grammar),
+            r.json_schema.as_ref(),
+        )
+    }
+
+    fn compile(
+        &self,
+        source: Vec<u8>,
+        grammar: TopLevelGrammar,
+        schema: Option<&Value>,
+    ) -> Result<Constraint> {
+        let (slot, miss) = {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = cache.get(&source) {
+                (slot, false)
+            } else if let Some(slot) = cache.pending.get(&source) {
+                (slot.clone(), false)
+            } else {
+                let slot = Slot::default();
+                cache.pending.insert(source.clone(), slot.clone());
+                (slot, true)
+            }
+        };
+        let result = slot.get_or_init(|| {
+            self.build(grammar, schema)
+                .map(Mutex::new)
+                .map_err(|e| format!("{e:#}"))
+        });
+        if miss {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.pending.remove(&source);
+            if result.is_ok() {
+                cache.insert(source, &slot);
+            }
+        }
+        let pristine = result.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let fresh = pristine.lock().unwrap_or_else(|e| e.into_inner()).fresh();
+        Ok(fresh)
+    }
+
+    fn build(&self, grammar: TopLevelGrammar, schema: Option<&Value>) -> Result<Constraint> {
+        let validator = schema
+            .map(jsonschema::validator_for)
+            .transpose()
+            .context("invalid JSON schema")?;
         let parser = self
             .parser
-            .create_parser(TopLevelGrammar::from_json_schema(plan.schema))
-            .context("schema cannot be used for constrained decoding")?;
+            .create_parser(grammar)
+            .context("cannot compile output grammar")?;
         let matcher = Matcher::new(Ok(parser)).into_cancellable();
         if let Some(e) = matcher.get_error() {
             bail!("grammar error: {e}");
         }
-        Ok(Constraint {
+        let fresh = Constraint {
             matcher,
-            validator,
-            tools: plan.tools,
+            validator: validator.map(Arc::new),
             vocab: self.vocab,
-        })
+        };
+        Ok(fresh)
     }
 }
 
-/// Rebase local references when nesting an argument schema under its tool.
-/// Resolvers are intentionally offline. An untrusted schema cannot select a URL.
-fn check_references(schema: &mut Value, base: &str, depth: usize) -> Result<()> {
+// Schemas supplied by a caller may reference their own document only.
+fn check_references(schema: &Value, depth: usize) -> Result<()> {
     ensure!(depth <= 96, "JSON schema nesting limit");
     match schema {
         Value::Array(items) => {
             for item in items {
-                check_references(item, base, depth + 1)?;
+                check_references(item, depth + 1)?;
             }
         }
         Value::Object(o) => {
@@ -111,11 +209,8 @@ fn check_references(schema: &mut Value, base: &str, depth: usize) -> Result<()> 
                         r == "#" || r.starts_with("#/"),
                         "only local JSON pointer references are supported"
                     );
-                    if !base.is_empty() {
-                        *item = format!("#{base}{}", &r[1..]).into();
-                    }
-                } else if key != "$id" {
-                    check_references(item, base, depth + 1)?;
+                } else {
+                    check_references(item, depth + 1)?;
                 }
             }
         }
@@ -124,56 +219,43 @@ fn check_references(schema: &mut Value, base: &str, depth: usize) -> Result<()> 
     Ok(())
 }
 
+pub fn validate_arguments(tool: &Tool, arguments: &Value) -> Result<()> {
+    ensure!(arguments.is_object(), "expected an argument object");
+    if tool.strict {
+        check_references(&tool.parameters, 0)?;
+        let validator = jsonschema::validator_for(&tool.parameters)?;
+        if let Err(e) = validator.validate(arguments) {
+            bail!(
+                "invalid arguments for {} at {}",
+                tool.name,
+                e.instance_path()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A schema is a decoder constraint, never a synthetic message.
 pub struct Plan {
     schema: Value,
-    tools: bool,
 }
 impl Plan {
     pub fn for_request(r: &Request) -> Result<Option<Self>> {
-        if !r.constrained() {
-            return Ok(None);
+        let mut size = 0;
+        for tool in &r.tools {
+            size += serde_json::to_vec(&tool.parameters)?.len();
+            check_references(&tool.parameters, 0)?;
+            if tool.strict {
+                jsonschema::validator_for(&tool.parameters)
+                    .context("invalid strict tool schema")?;
+            }
         }
-        r.validate()?;
-        let mut schema = if let Some(schema) = &r.json_schema {
-            schema.clone()
-        } else {
-            let mut choices = Vec::new();
-            for tool in &r.tools {
-                if matches!(&r.tool_choice,ToolChoice::Named(n) if n!=&tool.name) {
-                    continue;
-                }
-                let mut parameters = tool.parameters.clone();
-                parameters["type"] = "object".into();
-                check_references(
-                    &mut parameters,
-                    &format!("/anyOf/{}/properties/arguments", choices.len()),
-                    0,
-                )?;
-                choices.push(json!({"type":"object","properties":{"name":{"const":tool.name},"arguments":parameters},
-                    "required":["name","arguments"],"additionalProperties":false}));
-            }
-            if r.tool_choice == ToolChoice::Auto {
-                choices.push(json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}));
-            }
-            json!({"anyOf":choices})
-        };
-        ensure!(
-            serde_json::to_vec(&schema)?.len() <= 1 << 20,
-            "schema exceeds 1 MiB"
-        );
-        check_references(&mut schema, "", 0)?;
-        Ok(Some(Self {
-            schema,
-            tools: r.uses_tools(),
-        }))
-    }
-    pub fn instruction(&self) -> String {
-        let what = if self.tools {
-            "Return one JSON object. Use name and arguments to request a tool. Use text only when that option is allowed."
-        } else {
-            "Return only a JSON value satisfying this schema."
-        };
-        format!("{what}\n{}", self.schema)
+        if let Some(schema) = &r.json_schema {
+            size += serde_json::to_vec(schema)?.len();
+            check_references(schema, 0)?;
+        }
+        ensure!(size <= 1 << 20, "schema exceeds 1 MiB");
+        Ok(r.json_schema.clone().map(|schema| Self { schema }))
     }
 }
 
@@ -195,21 +277,20 @@ pub struct Masks {
 }
 pub struct Constraint {
     matcher: Matcher,
-    validator: jsonschema::Validator,
-    tools: bool,
+    validator: Option<Arc<jsonschema::Validator>>,
     vocab: usize,
 }
 
-#[derive(Debug, PartialEq)]
-pub enum Answer {
-    Json,
-    Text(String),
-    Call(ToolCall),
-}
-
 impl Constraint {
-    pub fn tools(&self) -> bool {
-        self.tools
+    fn fresh(&self) -> Self {
+        Self {
+            matcher: self.matcher.deep_clone(),
+            validator: self.validator.clone(),
+            vocab: self.vocab,
+        }
+    }
+    pub fn needs_json(&self) -> bool {
+        self.validator.is_some()
     }
     pub fn commit(&mut self, ids: &[u32]) -> Result<()> {
         for &id in ids {
@@ -304,39 +385,26 @@ impl Constraint {
         Ok(Masks { words, forced })
     }
 
-    pub fn finish(&mut self, id: u64, text: &str) -> Result<Answer> {
+    pub fn finish(&mut self, text: &str, called: bool) -> Result<()> {
         ensure!(
             self.matcher.is_accepting()?,
             "incomplete constrained output"
         );
-        let value: Value = serde_json::from_str(text).context("expected a complete JSON value")?;
-        if let Err(e) = self.validator.validate(&value) {
-            bail!("output violates schema at {}", e.instance_path());
+        if let Some(validator) = self.validator.as_ref().filter(|_| !called) {
+            let value: Value =
+                serde_json::from_str(text).context("expected a complete JSON value")?;
+            if let Err(e) = validator.validate(&value) {
+                bail!("output violates schema at {}", e.instance_path());
+            }
         }
-        if !self.tools {
-            return Ok(Answer::Json);
-        }
-        if let Some(body) = value.get("text").and_then(Value::as_str) {
-            return Ok(Answer::Text(body.into()));
-        }
-        let name = value["name"]
-            .as_str()
-            .context("missing tool name")?
-            .to_owned();
-        let arguments = value["arguments"].clone();
-        ensure!(arguments.is_object(), "tool arguments must be an object");
-        Ok(Answer::Call(ToolCall {
-            id: format!("call_{id:x}"),
-            name,
-            arguments,
-        }))
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bq_core::Tool;
+    use serde_json::json;
     fn parser(r: &Request) -> Constraint {
         Factory::from_env(Arc::new(toktrie::ApproximateTokEnv::single_byte()))
             .unwrap()
@@ -346,6 +414,69 @@ mod tests {
     fn ids(s: &str) -> Vec<u32> {
         s.bytes().map(u32::from).collect()
     }
+    #[test]
+    fn grammar_lru_reuses_pristine_matchers_and_bounds_source() {
+        let f = Factory::from_env(Arc::new(toktrie::ApproximateTokEnv::single_byte())).unwrap();
+        let plan = || Plan {
+            schema: json!({"enum":["one","two"]}),
+        };
+        let mut a = f.start(plan()).unwrap();
+        a.commit(&ids(r#""one""#)).unwrap();
+        let mut b = f.start(plan()).unwrap();
+        b.commit(&ids(r#""two""#)).unwrap();
+        assert!(Arc::ptr_eq(
+            a.validator.as_ref().unwrap(),
+            b.validator.as_ref().unwrap()
+        ));
+        let mut cache = f.cache.lock().unwrap();
+        assert_eq!(cache.entries.len(), 1);
+        let source = cache.entries[0].0.clone();
+        let pristine = cache.entries[0].1.clone();
+        for i in 0..MAX_GRAMMARS - 1 {
+            cache.insert(vec![i as u8], &pristine);
+        }
+        assert!(cache.get(&source).is_some());
+        cache.insert(vec![255], &pristine);
+        assert!(cache.get(&[0]).is_none() && cache.get(&source).is_some());
+        cache.insert(vec![1; MAX_SOURCE_BYTES + 1], &pristine);
+        assert_eq!(cache.entries.len(), MAX_GRAMMARS);
+        cache.insert(vec![2; MAX_SOURCE_BYTES], &pristine);
+        assert_eq!((cache.entries.len(), cache.bytes), (1, MAX_SOURCE_BYTES));
+    }
+    #[test]
+    fn concurrent_cache_misses_share_only_the_pristine_matcher() {
+        let f = Factory::from_env(Arc::new(toktrie::ApproximateTokEnv::single_byte())).unwrap();
+        let ready = std::sync::Barrier::new(8);
+        let slots = std::thread::scope(|s| {
+            let jobs: Vec<_> = (0..8)
+                .map(|n| {
+                    let f = &f;
+                    let ready = &ready;
+                    s.spawn(move || {
+                        ready.wait();
+                        let mut c = f
+                            .start(Plan {
+                                schema: json!({"type":"string","minLength":n%2+1}),
+                            })
+                            .unwrap();
+                        c.commit(&ids(r#""hi""#)).unwrap();
+                        c.finish(r#""hi""#, false).unwrap();
+                        c.validator.unwrap()
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|j| j.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        for (n, slot) in slots.iter().enumerate() {
+            assert!(Arc::ptr_eq(slot, &slots[n % 2]));
+        }
+        let cache = f.cache.lock().unwrap();
+        assert_eq!(cache.entries.len(), 2);
+        assert!(cache.pending.is_empty());
+    }
+
     #[test]
     fn rejected_branch_and_sibling_do_not_advance_matcher() {
         let mut r = Request::user("choose");
@@ -368,31 +499,21 @@ mod tests {
         assert_eq!(words[3 * stride..4 * stride], words[4 * stride..]);
         assert!(c.masks(&[1], &[0]).is_err());
         c.commit(&ids("by\"")).unwrap();
-        assert_eq!(c.finish(1, r#""by""#).unwrap(), Answer::Json);
-        assert!(c.finish(1, r#""zz""#).is_err());
+        c.finish(r#""by""#, false).unwrap();
+        assert!(c.finish(r#""zz""#, false).is_err());
     }
     #[test]
     fn tool_choice_and_local_refs() {
         let mut r = Request::user("do");
-        r.tools.push(Tool{name:"square".into(),description:"".into(),parameters:json!({"type":"object",
+        r.tools.push(Tool{name:"square".into(),description:"".into(),strict:false,parameters:json!({"type":"object",
             "$defs":{"arg":{"type":"integer"}},"properties":{"n":{"$ref":"#/$defs/arg"}},"required":["n"],"additionalProperties":false})});
-        for output in [
-            r#"{"name":"square","arguments":{"n":2}}"#,
-            r#"{"text":"hello"}"#,
-        ] {
-            let mut c = parser(&r);
-            c.commit(&ids(output)).unwrap();
-            let ans = c.finish(42, output).unwrap();
-            match ans {
-                Answer::Call(t) => assert_eq!(t.arguments["n"], 2),
-                Answer::Text(t) => assert_eq!(t, "hello"),
-                _ => panic!(),
-            }
-        }
-        r.tool_choice = ToolChoice::Required;
-        let mut c = parser(&r);
-        let bad = r#"{"text":"hello"}"#;
-        assert!(c.commit(&ids(bad)).is_err() || c.finish(1, bad).is_err());
+        assert!(!r.constrained());
+        assert!(Plan::for_request(&r).unwrap().is_none());
+        r.tools[0].strict = true;
+        assert!(r.constrained());
+        assert!(Plan::for_request(&r).unwrap().is_none());
+        validate_arguments(&r.tools[0], &json!({"n":2})).unwrap();
+        assert!(validate_arguments(&r.tools[0], &json!({"n":"2"})).is_err());
     }
     #[test]
     fn no_remote_references() {

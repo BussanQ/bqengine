@@ -36,6 +36,7 @@ fn idle_restore_constraints_and_cancel() -> Result<()> {
         let idle = engine.status()?;
         if idle.memory_bytes < loaded.memory_bytes / 2 {
             assert_eq!(idle.reused_tokens, 96);
+            assert_eq!(idle.cache_bytes, 0);
             break;
         }
         ensure!(
@@ -44,8 +45,13 @@ fn idle_restore_constraints_and_cancel() -> Result<()> {
         );
     }
     let resumed = engine.generate(request.clone())?;
-    assert_eq!(resumed.ids, hot.ids);
-    assert_eq!(resumed.usage.cached_tokens, 96);
+    // A short transient prompt has no disk checkpoint. Reload cold,
+    // then verify that a new prefix can still be cached and reused.
+    assert_eq!(resumed.ids, cold.ids);
+    assert_eq!(resumed.usage.cached_tokens, 0);
+    assert_eq!(engine.status()?.reused_tokens, 96);
+    let warmed = engine.generate(request.clone())?;
+    assert_eq!((warmed.usage.cached_tokens, warmed.ids), (96, hot.ids));
     assert_eq!(engine.status()?.reused_tokens, 192);
 
     // 98 prompt rows and a 64-token answer end on either side of
@@ -100,6 +106,7 @@ fn idle_restore_constraints_and_cancel() -> Result<()> {
 
     let mut structured =
         Request::user("Return an object with answer equal to 17.").with_max_tokens(64);
+    structured.thinking_budget = Some(0);
     structured.json_schema = Some(json!({
         "type":"object","required":["answer"],"additionalProperties":false,
         "properties":{"answer":{"type":"integer","enum":[17]}}
@@ -127,5 +134,109 @@ fn idle_restore_constraints_and_cancel() -> Result<()> {
     assert!(terminated);
     let status = engine.status()?;
     assert_eq!((status.cancelled, status.failed, status.active), (1, 0, 0));
+    engine.shutdown()
+}
+
+#[test]
+#[ignore = "requires Metal 4 and local Qwen4 or Inkling weights"]
+fn foreground_preempts_and_replays_once() -> Result<()> {
+    use bq_engine::Priority;
+    let mut config = Config::new(env::var("BQ_TEST_MODEL")?).with_draft(env::var("BQ_TEST_DRAFT")?);
+    config.files.language_only = true;
+    config.kv = Kv::Bf16;
+    config.lanes = 1;
+    config.context = 2048;
+    config.exact_cached_states = true;
+    config.ple = Residency::Stream { bytes: 32 << 20 };
+    let engine = Engine::open(config)?;
+    let mut job = Request::tokens((50..148).collect()).with_max_tokens(128);
+    job.priority = Priority::Background;
+    job.ignore_eos = true;
+    job.sampling.frequency_penalty = 0.05;
+    let mut starts = 0;
+    let mut ids = vec![];
+    let mut foreground = false;
+    let mut done = false;
+    for e in engine.stream(job.clone())? {
+        match e? {
+            Event::Start { .. } => starts += 1,
+            Event::Delta { ids: part, .. } => {
+                ids.extend(part);
+                if ids.len() >= 8 && !foreground {
+                    let mut urgent = Request::tokens((800..845).collect()).with_max_tokens(4);
+                    urgent.priority = Priority::Foreground;
+                    urgent.ignore_eos = true;
+                    assert_eq!(engine.generate(urgent)?.ids.len(), 4);
+                    assert_eq!(engine.status()?.completed, 1);
+                    foreground = true;
+                }
+            }
+            Event::Done { reason, usage, .. } => {
+                assert_eq!(reason, FinishReason::Length);
+                assert_eq!(usage.output_tokens, 128);
+                done = true;
+            }
+            _ => (),
+        }
+    }
+    assert!(foreground && done);
+    assert_eq!((starts, ids.len()), (1, 128));
+    let stats = engine.status()?;
+    assert_eq!(
+        (stats.completed, stats.suspensions, stats.resumptions),
+        (2, 1, 1)
+    );
+    assert!(stats.replayed_tokens > 0);
+
+    // A suspended request can still be cancelled. Preserve its metrics
+    // without bringing the lane or its KV back to the GPU.
+    job.max_tokens = 384;
+    let mut paused = engine.stream(job)?;
+    let mut seen = 0;
+    for event in &mut paused {
+        if let Event::Delta { ids, .. } = event? {
+            seen += ids.len();
+            if seen >= 8 {
+                break;
+            }
+        }
+    }
+    let mut urgent = Request::tokens((900..950).collect()).with_max_tokens(128);
+    urgent.priority = Priority::Foreground;
+    urgent.ignore_eos = true;
+    let mut stream = engine.stream(urgent)?;
+    for event in &mut stream {
+        if let Event::Delta { .. } = event? {
+            break;
+        }
+    }
+    paused.cancel();
+    let mut cancelled = false;
+    for event in paused {
+        match event? {
+            Event::Delta { ids, .. } => seen += ids.len(),
+            Event::Done {
+                reason,
+                metrics,
+                usage,
+                ..
+            } => {
+                assert_eq!(reason, FinishReason::Cancelled);
+                assert_eq!(usage.output_tokens as usize, seen);
+                assert!(metrics.verification_cycles > 0);
+                cancelled = true;
+            }
+            _ => (),
+        }
+    }
+    assert!(cancelled);
+    for event in stream {
+        event?;
+    }
+    let stats = engine.status()?;
+    assert_eq!(
+        (stats.suspensions, stats.resumptions, stats.cancelled),
+        (2, 1, 1)
+    );
     engine.shutdown()
 }

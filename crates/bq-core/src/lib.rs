@@ -124,6 +124,23 @@ impl Default for Sampling {
     }
 }
 impl Sampling {
+    /// Published sampling profile. The protocol layer supplies a new seed per request.
+    pub fn for_family(family: Family) -> Self {
+        let (temperature, top_p, top_k, min_p) = match family {
+            Family::Inkling => (1., 1., 0, 0.),
+            Family::Qwen35Moe => (0.6, 0.95, 20, 0.),
+            Family::Nemo => (1., 1., 0, 0.005),
+            Family::Muse => (1., 0.95, 64, 0.),
+            _ => (1., 0.95, 20, 0.),
+        };
+        Self {
+            temperature,
+            top_p,
+            top_k,
+            min_p,
+            ..Self::default()
+        }
+    }
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.temperature == 0.0
@@ -148,6 +165,9 @@ impl Sampling {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Tool {
     pub name: String,
+    /// Require the generated argument object to satisfy the declared schema.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict: bool,
     #[serde(default)]
     pub description: String,
     #[serde(default = "object_schema")]
@@ -175,9 +195,22 @@ pub struct Request {
     pub priority: Priority,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub thinking_budget: Option<u32>,
+    pub chat_template_kwargs: serde_json::Map<String, Value>,
+    pub preserve_thinking: Option<bool>,
+    pub strict_thinking: bool,
+    pub thinking_end_text: Option<String>,
+    /// Omit the reasoning payload while still recording its usage.
+    pub omit_thinking: bool,
     pub json_schema: Option<Value>,
     pub tools: Vec<Tool>,
+    /// Original function declarations, in client order. None is the prompt
+    /// head, Some(i) is a later declaration preceding message i.
+    pub tool_declarations: Vec<(Option<usize>, Vec<Value>)>,
+    /// Only the format supplied by the caller, for templates that read it.
+    pub response_format: Option<Value>,
     pub tool_choice: ToolChoice,
+    /// Allow more than one tool call in a turn. Named choices always select one.
+    pub parallel_tool_calls: bool,
     pub stop: Vec<String>,
     pub stop_token_ids: Vec<u32>,
     pub cache_salt: String,
@@ -196,9 +229,17 @@ impl Request {
             priority: Priority::Normal,
             reasoning_effort: None,
             thinking_budget: None,
+            chat_template_kwargs: Default::default(),
+            preserve_thinking: None,
+            strict_thinking: false,
+            thinking_end_text: None,
+            omit_thinking: false,
             json_schema: None,
             tools: Vec::new(),
+            tool_declarations: Vec::new(),
+            response_format: None,
             tool_choice: ToolChoice::Auto,
+            parallel_tool_calls: true,
             stop: Vec::new(),
             stop_token_ids: Vec::new(),
             cache_salt: String::new(),
@@ -227,7 +268,11 @@ impl Request {
         !self.tools.is_empty() && !matches!(self.tool_choice, ToolChoice::None)
     }
     pub fn constrained(&self) -> bool {
-        self.json_schema.is_some() || self.uses_tools()
+        self.json_schema.is_some()
+            || (!self.tools.is_empty()
+                && (self.tool_choice != ToolChoice::Auto
+                    || !self.parallel_tool_calls
+                    || self.tools.iter().any(|t| t.strict)))
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -244,31 +289,22 @@ impl Request {
         );
         ensure!(self.cache_salt.len() <= 4096, "cache_salt too long");
         ensure!(
-            !self.uses_tools() || self.json_schema.is_none(),
-            "choose tool calls or json_schema for a single request"
+            self.tools.is_empty() || matches!(self.input, Input::Chat(_)),
+            "tool declarations require chat input"
+        );
+        ensure!(
+            self.json_schema.is_none()
+                || matches!(self.tool_choice, ToolChoice::None | ToolChoice::Auto),
+            "cannot require a tool and a structured answer together"
         );
         ensure!(
             !self.constrained() || (self.stop.is_empty() && self.stop_token_ids.is_empty()),
             "stop sequences may interrupt a constrained response"
         );
         ensure!(
-            !self.constrained() || self.thinking_budget.is_none(),
-            "explicit thinking budget is incompatible with a token mask"
-        );
-        ensure!(
             !self.ignore_eos || !self.constrained(),
             "ignore_eos conflicts with a grammar"
         );
-        if let Some(n) = self.thinking_budget {
-            ensure!(
-                n < self.max_tokens,
-                "thinking budget must leave space for an answer"
-            );
-            ensure!(
-                self.reasoning_effort != Some(ReasoningEffort::None),
-                "thinking is disabled"
-            );
-        }
         if let Some(schema) = &self.json_schema {
             ensure!(
                 schema.is_object() || schema.is_boolean(),
@@ -356,6 +392,7 @@ mod tests {
         assert!(r.validate().is_err());
         r.tools.push(Tool {
             name: "search".into(),
+            strict: false,
             description: String::new(),
             parameters: object_schema(),
         });

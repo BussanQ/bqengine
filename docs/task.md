@@ -4,7 +4,7 @@
 
 **V1.0 仅验收底层推理引擎。** 版本计划从 V0.8 直接进入 V1.0。交付范围包括 Rust 推理库和本地 CLI。CLI 可通过 `serve` 提供 HTTP 和 SSE。宿主程序负责界面、安装和更新。
 
-**当前为 `1.0.0-dev`。** 已交付[底层引擎开发版](./v1-engine.md)的代码、Rust 示例和本地 CLI。新版 Engine 的 [Qwen4 XL 对照](./qwen4-v1.md)和 [Inkling-2-Mini IQ1_S 对照](./inkling-v1.md)已覆盖单请求和四路并发。性能和质量矩阵仍有未达标和未测场景，尚未发布 V1.0 正式版。
+**当前为 `1.0.1`。** 已交付[底层引擎](./v1-engine.md)的代码、Rust 示例和本地 CLI。新版 Engine 的 [Qwen4 XL 对照](./qwen4-v1.md)和 [Inkling-2-Mini IQ1_S 对照](./inkling-v1.md)已覆盖单请求和四路并发。性能和质量矩阵仍有未达标和未测场景，尚未发布 V1.0 正式版。
 
 **此前单流路径的实测**　[Qwen4](#qwen4-直接采用-splash-内核) 和 [Inkling-2-Mini](#inkling-2-mini-直接采用-splash-内核) 已分别接入 Splash 的分块实现。在固定 8 行候选上，Qwen4 主模型 GPU 验证耗时缩短 41.7%，Inkling 缩短 55.6%。单请求仍要分别检查提示长度、候选接受量、缓存和输出质量。
 
@@ -50,7 +50,7 @@
 - [x] `bq-core`、`bq-engine`、`bq-scheduler` 提供多轮对话、原始 token、思考预算、同步与异步流、取消、超时、资源回收、统计和缓存清理。模型线程独占执行图。Rust 在处理输入前预留队列与内存额度。
 - [x] `bq-models` 以 Rust 实现架构、批量执行、分页 KV、前缀与 SSD 缓存、PLE 和专家按需读取。保留原有 `bq-metal` 单流路径。详见[代码来源与授权](../crates/bq-models/native/README.md)。
 - [x] `bq-hub` 处理本地文件、分片、草稿查找和按需下载。`--model owner/repo:量化版本` 优先使用 BQEngine 和 Hugging Face 缓存，支持 `--offline`。`bq-tokenizer` 读取多种字节 BPE、Safetensors 快照的分词文件以及 MiniJinja 模板。
-- [x] `bq-dflash` 复用候选选择器、树路径和历史复制。`bq-sampling` 将 llguidance 掩码应用到验证树，工具参数再做完整 Schema 校验。
+- [x] `bq-dflash` 复用候选选择器、树路径和历史复制。`bq-sampling` 将 llguidance 掩码应用到验证树，普通自动工具选择由模型决定，严格工具的参数再做完整 Schema 校验。
 - [x] `bq-api` 完成 OpenAI Chat Completions、Responses 和 Anthropic Messages 的请求、结果、流式事件和用量适配。宿主负责会话、工具执行与传输。
 - [x] `bq-vision` 处理图片、PDF 文字和页面、视频双帧采样。输入展开与 Qwen、Inkling、Muse、Pixtral 的视觉编码入口衔接。
 - [x] `bqengine models / validate / describe / request / serve` 共用引擎组件。`run --ids-stdin` 保留原有协议。使用示例见[接入指南](./v1-engine.md)。
@@ -59,10 +59,34 @@
 
 在本机 M4 Pro 64 GiB 上，省略上下文、内存、并发和 SSD 参数时，Qwen4 XL 与 Inkling-2-Mini IQ1_S 分别报告 1,048,576 和 1,010,000 个 token，临时 SSD 配额均为 32 GiB。两者均通过三种协议的 JSON、SSE、断流取消及四路并发检查。复测可使用 [check_serve.py](../benchmarks/check_serve.py) 的 `--check-lanes` 选项。
 
-- Qwen4 XL 使用相同的四个短提示、省略输出上限时，按最大输出预留 KV 的版本同时活跃 2 路，按需预留后为 4 路。另用四个不同提示各强制输出 544 个 token，均超过 512 个 token 的初始预留并完成。
+- 早期 512 token 预留版本的 Qwen4 XL 使用相同的四个短提示、省略输出上限时，按最大输出预留 KV 的版本同时活跃 2 路，按需预留后为 4 路。另用四个不同提示各强制输出 544 个 token，均超过 512 个 token 的初始预留并完成。
 - Inkling 指定 `--max-context 512 --ssd-mib 0`，输入占 21 个 token。忽略 EOS 后，省略上限、显式指定 50,000 和 7 分别生成 491、491 和 7 个 token，磁盘缓存用量为 0。
 
 这些检查验证启动时公布的容量与短请求调度，未覆盖填满整个原生窗口的推理。
+
+### 采样、验证行与并发策略复核
+
+2026-12-31 在 M4 Pro 64 GiB 上对比自动验证行策略修改前后的 BQEngine。两版均使用 Release 的 [bench_ids](../crates/bq-engine/examples/bench_ids.rs)。各模型两版使用相同的代码补全输入 ID，Qwen4 输入 56 个 token，Inkling 输入 57 个 token。单通道，`auto`，上下文 4096，BF16 KV，关闭激活量化和 SSD。温度 0，种子 42，每轮换独立缓存盐，生成 64 个 token。先预热 1 轮，再测 5 轮。解码速度按 63 除以首 token 到生成结束的秒数计算。
+
+| 模型 | 内存上限 | 改动前中位数 | 最终中位数 | 最终 5 轮解码速度，单位 tok/s |
+|---|---:|---:|---:|---|
+| Qwen4 UD-Q4_K_XL | 27648 MiB | 148.90 | 150.27 | 151.37、150.36、150.27、148.03、148.98 |
+| Inkling-2-Mini UD-IQ1_S | 16384 MiB | 103.12 | 103.83 | 103.83、104.02、103.52、105.55、103.30 |
+
+正式样本两版均为 14 轮验证，各模型的 64 个输出 ID 逐一相同。Inkling 改动后的预热轮为 15 轮验证，输出序列与正式样本不同。动态选行可能改变数值计算顺序。这组短输入检查没有测量 Splash，也无法据此推断长上下文或其他工作负载的加速幅度。
+
+用 `request --batch` 另测默认采样，固定 `--verify-rows all` 和 `seed: 0` 时两款模型省略采样参数与显式使用各自默认值的结果一致。Inkling 的三种协议和 Qwen4 的 Chat 均验证了工具参数增量拼接。单通道 Inkling 前台请求抢占后，后台请求恢复且总共输出 128 个 token。取消暂停中的请求保留已生成计数，不触发重新加载。
+
+新预留策略下，使用默认上下文、默认临时 SSD 配额和 `--lanes 4`，每个模型同时提交四条未指定输出上限的短请求，随后追加一条超过 2300 个 token 的提示。两款模型的 `max_batch_width` 均为 4，四条短请求均正常停止。批次结束时均未挂起，`cache_disk_bytes` 为 0。此检查未制造整机内存压力。
+
+### 模板和资源策略复核
+
+以本机 Splash 1.9.3 的请求处理代码和两套实际 GGUF 分词器为参照。使用 BQEngine `request --tokenize-only` 和 Splash 的 `Frontend` 离线渲染同一批请求，每款模型 19 组共 38 组，输入 ID 逐一一致。包括工具字段顺序、开关思考、历史工具调用、特殊标记、系统和中途工具声明、重定义、JSON Object 与 JSON Schema。两款模型的单次自动调用语法均接受单独正文、单独调用和先正文后调用。
+
+- 直接请求“8 加 9 等于多少”并提交限定答案为 17 的 Schema。未向提示追加 JSON 指令。Inkling 和 Qwen4 分别验证不开启思考和使用 12 个思考 token，结果均可解析且满足 Schema。两款模型也都正确生成顶层和 system 消息声明的天气工具调用。
+- 同进程单通道连续提交天气工具请求、工具结果、两条共享长系统提示的请求。Inkling、Qwen4 分别复用 695 和 697 个 CPU 分词 token，均复用 31 个历史生成 token。此数值与设备端 KV 命中独立。
+- Inkling 用独立临时目录测试持久缓存。首个 2112 token 检查点为 126766732 字节。新增 512 个 token 后的记录为 56477076 字节，同一 2624 token 检查点完整写入需要 135417932 字节。重启后从 SSD 命中 2624 个 token。单独移除测试目录中的父记录后，下一进程按缓存未命中重新计算并保存完整记录。
+- 检查优先级提升、资源重试、限速、并发语法编译及跨会话缓存隔离。Inkling 在 Metal 上验证抢占、恢复、取消、空闲释放和重载。本轮未比较两端的整机吞吐。
 
 ### 开发阶段的无模型验证
 

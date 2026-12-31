@@ -221,7 +221,7 @@ impl Sampler {
                 cut.waits[i] = cutoff.waits as u32;
                 cut.count[i] = n as u32;
                 cut.close[i] = *cutoff.end.last().unwrap();
-                cut.also_ends[i] = policy.also_ends;
+                cut.also_ends[i] = j.also_ends;
                 self.cutoff.write_at(i * VERIFY * 4, &cutoff.end[..n]);
                 cuts = true;
             }

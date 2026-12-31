@@ -10,6 +10,8 @@ pub use bq_scheduler::{Cancellation, Limits as QueueLimits, Stream};
 pub use bq_vision::Limits as MediaLimits;
 
 #[cfg(target_os = "macos")]
+mod calls;
+#[cfg(target_os = "macos")]
 mod config;
 #[cfg(target_os = "macos")]
 mod decode;

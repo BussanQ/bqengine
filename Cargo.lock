@@ -277,25 +277,26 @@ checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
 
 [[package]]
 name = "bq-api"
-version = "1.0.0-dev"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bq-core",
+ "getrandom 0.3.4",
  "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "bq-cache"
-version = "1.0.0-dev"
+version = "1.0.1"
 dependencies = [
  "anyhow",
 ]
 
 [[package]]
 name = "bq-cli"
-version = "1.0.0-dev"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -316,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "bq-core"
-version = "1.0.0-dev"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -325,14 +326,14 @@ dependencies = [
 
 [[package]]
 name = "bq-dflash"
-version = "1.0.0-dev"
+version = "1.0.1"
 dependencies = [
  "anyhow",
 ]
 
 [[package]]
 name = "bq-engine"
-version = "1.0.0-dev"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "bq-cache",
@@ -354,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "bq-formats"
-version = "1.0.0-dev"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "bq-tensor",
@@ -365,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "bq-hub"
-version = "1.0.0-dev"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -383,7 +384,7 @@ dependencies = [
 
 [[package]]
 name = "bq-metal"
-version = "1.0.0-dev"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "block2",
@@ -400,7 +401,7 @@ dependencies = [
 
 [[package]]
 name = "bq-models"
-version = "1.0.0-dev"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "block2",
@@ -425,7 +426,7 @@ dependencies = [
 
 [[package]]
 name = "bq-ops"
-version = "1.0.0-dev"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "bq-tensor",
@@ -434,7 +435,7 @@ dependencies = [
 
 [[package]]
 name = "bq-sampling"
-version = "1.0.0-dev"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "bq-core",
@@ -447,7 +448,7 @@ dependencies = [
 
 [[package]]
 name = "bq-scheduler"
-version = "1.0.0-dev"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "bq-core",
@@ -456,33 +457,36 @@ dependencies = [
 
 [[package]]
 name = "bq-tensor"
-version = "1.0.0-dev"
+version = "1.0.1"
 dependencies = [
  "anyhow",
 ]
 
 [[package]]
 name = "bq-tokenizer"
-version = "1.0.0-dev"
+version = "1.0.1"
 dependencies = [
  "ahash",
+ "aho-corasick",
  "anyhow",
  "base64 0.22.1",
  "bq-core",
  "bq-formats",
  "chrono",
+ "getrandom 0.3.4",
  "minijinja",
  "minijinja-contrib",
  "regex",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokenizers",
 ]
 
 [[package]]
 name = "bq-vision"
-version = "1.0.0-dev"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "bq-core",

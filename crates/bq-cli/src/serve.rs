@@ -1,6 +1,6 @@
 //! HTTP transport for a single shared model. The response owns the engine
 //! stream, so dropping the HTTP body also cancels incomplete generation.
-use crate::request::EngineArgs;
+use crate::request::{EngineArgs, Generation};
 use anyhow::{ensure, Context, Result};
 use axum::{
     extract::{rejection::JsonRejection, DefaultBodyLimit, Request, State},
@@ -28,6 +28,8 @@ use tokio::{
 pub struct Serve {
     #[command(flatten)]
     engine: EngineArgs,
+    #[command(flatten)]
+    generation: Generation,
     /// 监听地址，默认仅本机可访问
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
@@ -46,6 +48,7 @@ pub struct Serve {
 struct App {
     engine: Engine,
     model: Arc<str>,
+    defaults: Arc<bq_api::Defaults>,
 }
 
 #[tokio::main]
@@ -64,10 +67,15 @@ pub async fn run(args: Serve) -> Result<()> {
     if !addr.ip().is_loopback() && args.api_key.is_none() {
         eprintln!("警告：服务在非回环地址开放且未启用认证。请仅在可信网络使用。");
     }
-    let engine = Engine::open_async(config).await?;
+    let (engine, defaults) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let (model, defaults) = args.generation.prepare(config)?;
+        Ok((model.load()?, defaults))
+    })
+    .await??;
     let model = args.model_name.unwrap_or_else(|| engine.name().into());
     let app = App {
         engine: engine.clone(),
+        defaults: Arc::new(defaults),
         model: model.into(),
     };
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -154,6 +162,8 @@ async fn health(State(app): State<App>) -> Response {
             "status":"ok", "model":&*app.model, "active":s.active, "queued":s.queued,
             "completed":s.completed, "cancelled":s.cancelled, "context":s.context,
             "lanes":s.lanes, "max_batch_width":s.max_batch_width,
+            "suspensions":s.suspensions,"resumptions":s.resumptions,"replayed_tokens":s.replayed_tokens,
+            "tokenizer_prefix_tokens":s.tokenizer_prefix_tokens,"reused_turn_tokens":s.reused_turn_tokens,
             "cache_hits":s.cache_hits, "cache_bytes":s.cache_bytes,
             "cache_disk_bytes":s.cache_disk_bytes, "cache_disk_limit":s.cache_disk_limit
         }))
@@ -230,7 +240,7 @@ async fn infer(
     // Template rendering, inline media and grammar setup may block. Admit
     // the job before sending SSE headers so invalid requests get HTTP errors.
     let submission = tokio::task::spawn_blocking(move || {
-        let call = Call::parse(protocol, &value)?;
+        let call = Call::parse_with(protocol, &value, &app.defaults)?;
         if call.model.as_deref().is_some_and(|id| id != &*app.model) {
             return Ok(None);
         }
@@ -329,6 +339,34 @@ mod tests {
         assert!(parse("bqengine serve --model m --lanes 0").is_err());
         assert!(parse("bqengine serve --model m --port 65536").is_err());
         assert!(parse("bqengine request --model m --batch --stats").is_ok());
+    }
+
+    #[test]
+    fn generation_defaults_for_request_and_serve() {
+        let parse = |args: &str| Cli::try_parse_from(args.split_whitespace());
+        for command in ["request", "serve"] {
+            let cli=parse(&format!("bqengine {command} --model m --sampling-default top_k=-1 --sampling-default temperature=0 --strict-thinking --default-reasoning-effort low --thinking-token-budget 0 --thinking-end-text </think>")).unwrap();
+            if let Command::Serve(s) = cli.command {
+                let defaults = s.generation.defaults(bq_engine::Family::Qwen4).unwrap();
+                assert_eq!(
+                    (defaults.sampling.temperature, defaults.sampling.top_k),
+                    (0., 0)
+                );
+                assert_eq!(
+                    (defaults.strict, defaults.thinking_budget),
+                    (bq_api::StrictThinking::On, Some(0))
+                );
+            }
+            for flags in [
+                "--reasoning-effort low --default-reasoning-effort high",
+                "--sampling-default temperature=-1",
+                "--sampling-default bad=0",
+                "--thinking-end-text missing",
+                "--strict-thinking never",
+            ] {
+                assert!(parse(&format!("bqengine {command} --model m {flags}")).is_err());
+            }
+        }
     }
 
     #[test]

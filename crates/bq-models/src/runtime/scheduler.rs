@@ -3,9 +3,98 @@
 //! CPU-only batch planning. The caller supplies only runnable lanes. A
 //! suspended lane retains its position and can rejoin at any boundary.
 use crate::state::{CHUNK, PAGE};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-const GAP: f64 = 500.0;
+const GAP: f64 = 500.;
+const PROMOTE: Duration = Duration::from_secs(10);
+const RETRY: Duration = Duration::from_millis(100);
+const RESOURCE_LIMIT: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+pub(super) struct Wait {
+    first: Option<Instant>,
+    next: Option<Instant>,
+}
+impl Wait {
+    pub fn refused(&mut self, now: Instant) {
+        self.first.get_or_insert(now);
+        self.next = Some(now + RETRY);
+    }
+    pub fn pending(&self) -> bool {
+        self.first.is_some()
+    }
+    pub fn expired(&self, now: Instant) -> bool {
+        self.first
+            .is_some_and(|since| now.saturating_duration_since(since) >= RESOURCE_LIMIT)
+    }
+    pub fn ready(&self, now: Instant) -> bool {
+        self.next.is_none_or(|next| now >= next)
+    }
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Priority {
+    pub tier: u8,
+    behind: Duration,
+}
+impl Priority {
+    pub fn new(tier: u8) -> Self {
+        Self {
+            tier,
+            ..Self::default()
+        }
+    }
+    pub fn account(&mut self, served: u8, elapsed: Duration) -> bool {
+        if served >= self.tier {
+            return false;
+        }
+        self.behind += elapsed;
+        if self.behind < PROMOTE {
+            return false;
+        }
+        self.behind = Duration::ZERO;
+        self.tier -= 1;
+        true
+    }
+}
+
+// Accumulate small pauses. Sleeping after every short decode command
+// repeatedly pays the latency of restarting an idle GPU.
+#[derive(Default)]
+pub(super) struct Throttle {
+    debt: f64,
+    until: Option<Instant>,
+}
+impl Throttle {
+    pub fn charge(&mut self, now: Instant, elapsed: Duration, share: u32) {
+        if share >= 100 {
+            return;
+        }
+        self.debt += elapsed.as_secs_f64() * (100. / share as f64 - 1.);
+        if self.debt >= 0.050 {
+            self.flush(now);
+        }
+    }
+    pub fn flush(&mut self, now: Instant) {
+        if self.debt > 0. {
+            self.until = Some(now + Duration::from_secs_f64(self.debt));
+            self.debt = 0.;
+        }
+    }
+    pub fn delay(&mut self, now: Instant) -> Option<f64> {
+        let until = self.until?;
+        if until > now {
+            return Some((until - now).as_secs_f64() * 1000.);
+        }
+        self.until = None;
+        self.debt = -(now - until).as_secs_f64().min(0.050);
+        None
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Ready {
     pub id: usize,
@@ -32,10 +121,29 @@ pub(super) struct Scheduler {
 }
 
 impl Scheduler {
+    pub fn cycle_bound_ms(&self) -> f64 {
+        if self.waiting_prompt {
+            GAP
+        } else {
+            f64::INFINITY
+        }
+    }
+
     pub fn plan(&mut self, ready: impl Iterator<Item = Ready>, long_share: f64) -> Plan {
         let mut prompts = Vec::new();
         let mut decode = Vec::new();
+        // A dispatch contains only the highest runnable tier. Promotion
+        // is based on actual time served to a higher tier, never queue age.
+        let mut tier = u8::MAX;
         for lane in ready {
+            if lane.priority > tier {
+                continue;
+            }
+            if lane.priority < tier {
+                tier = lane.priority;
+                prompts.clear();
+                decode.clear();
+            }
             if lane.left == 0 {
                 decode.push(lane.id);
             } else {
@@ -66,11 +174,10 @@ impl Scheduler {
             CHUNK
         };
         // Give short prompts a chance to finish in one command. Reserve
-        // a fraction for long prompts, promoting lower priorities with age.
+        // a fraction for long prompts at the same priority.
         if prompts.iter().map(|s| s.left).sum::<usize>() > limit {
             prompts.sort_by_key(|s| {
                 (
-                    s.priority.saturating_sub(s.waiting.as_secs().min(2) as u8),
                     s.left > limit,
                     s.left.min(limit),
                     std::cmp::Reverse(s.waiting),
@@ -171,6 +278,67 @@ mod tests {
             self.schedule.completed(Duration::from_millis(5), 0.5);
             plan
         }
+    }
+    #[test]
+    fn only_higher_priority_work_earns_one_command_after_ten_seconds() {
+        let mut p = Priority::new(2);
+        assert!(!p.account(2, Duration::from_secs(60)));
+        assert!(!p.account(1, Duration::from_millis(9999)));
+        assert!(p.account(0, Duration::from_millis(1)));
+        assert_eq!(p.tier, 1);
+        assert!(!p.account(1, Duration::from_secs(60)));
+        assert!(p.account(0, Duration::from_secs(10)));
+        assert_eq!(p.tier, 0);
+        let mut scheduler = Scheduler::default();
+        let lanes = [(1, 2, 0), (2, 0, 42), (3, 1, 10)].map(|(id, priority, left)| Ready {
+            id,
+            priority,
+            left,
+            waiting: Duration::from_secs(120),
+        });
+        assert!(
+            matches!(scheduler.plan(lanes.into_iter(),0.35),Plan::Prompt(rows) if rows==[(2,42)])
+        );
+        let lanes = [(1, 1, 0), (2, 0, 0), (3, 0, 0)].map(|(id, priority, left)| Ready {
+            id,
+            priority,
+            left,
+            waiting: Duration::ZERO,
+        });
+        assert!(matches!(scheduler.plan(lanes.into_iter(),0.35),Plan::Decode(rows) if rows==[2,3]));
+    }
+
+    #[test]
+    fn resource_wait_backs_off_and_clears_on_progress() {
+        let now = Instant::now();
+        let mut wait = Wait::default();
+        assert!(wait.ready(now));
+        wait.refused(now);
+        assert!(!wait.ready(now + Duration::from_millis(99)));
+        assert!(wait.ready(now + Duration::from_millis(100)));
+        wait.refused(now + Duration::from_secs(29));
+        assert!(!wait.expired(now + Duration::from_secs(29)));
+        assert!(wait.expired(now + Duration::from_secs(30)));
+        wait.clear();
+        assert!(!wait.expired(now + Duration::from_secs(40)));
+        assert!(wait.ready(now));
+    }
+
+    #[test]
+    fn gpu_share_coalesces_short_commands() {
+        let now = Instant::now();
+        let mut throttle = Throttle::default();
+        for _ in 0..4 {
+            throttle.charge(now, Duration::from_millis(10), 50);
+            assert_eq!(throttle.delay(now), None);
+        }
+        throttle.charge(now, Duration::from_millis(10), 50);
+        assert_eq!(throttle.delay(now), Some(50.));
+        assert_eq!(throttle.delay(now + Duration::from_millis(55)), None);
+        throttle.charge(now, Duration::from_millis(50), 50);
+        assert_eq!(throttle.delay(now), None);
+        throttle.flush(now);
+        assert_eq!(throttle.delay(now), Some(45.));
     }
     #[test]
     fn mixed_arrivals_cancel_and_resume() {

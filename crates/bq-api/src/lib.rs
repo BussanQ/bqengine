@@ -8,6 +8,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+mod defaults;
+pub use defaults::{effort, Defaults, StrictThinking};
 mod input;
 mod output;
 mod stream;
@@ -47,7 +49,10 @@ pub struct Call {
 }
 impl Call {
     pub fn parse(protocol: Protocol, body: &Value) -> Result<Self> {
-        input::parse(protocol, body)
+        Self::parse_with(protocol, body, &Defaults::default())
+    }
+    pub fn parse_with(protocol: Protocol, body: &Value, defaults: &Defaults) -> Result<Self> {
+        input::parse(protocol, body, defaults)
     }
     pub fn response(&self, response: &Response, model: &str) -> Value {
         self.protocol.response(response, model)

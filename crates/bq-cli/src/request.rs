@@ -1,5 +1,5 @@
 use anyhow::{anyhow, ensure, Context, Result};
-use bq_api::{Call, Protocol};
+use bq_api::{Call, Defaults, Protocol, StrictThinking};
 use bq_engine::{Activations, Config, Engine, Family, Kv, Model, Residency, Verification};
 use clap::Args;
 use serde_json::{json, Value};
@@ -72,7 +72,7 @@ pub struct Input {
     batch: bool,
 }
 impl Input {
-    fn read(&self) -> Result<Vec<Call>> {
+    fn read(&self) -> Result<Value> {
         const LIMIT: u64 = 128 << 20;
         let reader: Box<dyn Read> = match &self.input {
             Some(p) => Box::new(File::open(p)?),
@@ -81,10 +81,12 @@ impl Input {
         let mut bytes = Vec::new();
         reader.take(LIMIT + 1).read_to_end(&mut bytes)?;
         ensure!(bytes.len() as u64 <= LIMIT, "input exceeds 128 MiB");
+        serde_json::from_slice(&bytes).context("expected a JSON request")
+    }
+    fn parse(&self, value: &Value, defaults: &Defaults) -> Result<Vec<Call>> {
         let protocol = self.protocol.parse::<Protocol>()?;
-        let value: Value = serde_json::from_slice(&bytes).context("expected a JSON request")?;
         if !self.batch {
-            return Ok(vec![Call::parse(protocol, &value)?]);
+            return Ok(vec![Call::parse_with(protocol, value, defaults)?]);
         }
         let items = value
             .as_array()
@@ -96,8 +98,75 @@ impl Input {
         items
             .iter()
             .enumerate()
-            .map(|(i, v)| Call::parse(protocol, v).with_context(|| format!("request {i}")))
+            .map(|(i, v)| {
+                Call::parse_with(protocol, v, defaults).with_context(|| format!("request {i}"))
+            })
             .collect()
+    }
+}
+
+fn sampling_option(value: &str) -> Result<String> {
+    Defaults::default().set_sampling(value)?;
+    Ok(value.into())
+}
+fn ending(value: &str) -> Result<String> {
+    ensure!(
+        value.ends_with("</think>"),
+        "--thinking-end-text must end in </think>"
+    );
+    Ok(value.into())
+}
+fn strict_mode(value: &str) -> Result<StrictThinking> {
+    Ok(match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" => StrictThinking::On,
+        "0" | "false" | "off" => StrictThinking::Off,
+        "auto" => StrictThinking::Auto,
+        _ => anyhow::bail!("expected on, off, or auto"),
+    })
+}
+
+#[derive(Args)]
+pub struct Generation {
+    /// 缺省采样参数，如 temperature=0，可重复设置
+    #[arg(long, value_name="NAME=VALUE",value_parser=sampling_option)]
+    sampling_default: Vec<String>,
+    /// 强制所有请求使用指定思考等级
+    #[arg(long,value_parser=bq_api::effort,conflicts_with="default_reasoning_effort")]
+    reasoning_effort: Option<bq_engine::ReasoningEffort>,
+    /// Chat 和 Responses 未指定时使用的思考等级
+    #[arg(long,value_parser=bq_api::effort)]
+    default_reasoning_effort: Option<bq_engine::ReasoningEffort>,
+    /// 未指定思考预算时的上限
+    #[arg(long)]
+    thinking_token_budget: Option<u32>,
+    /// 阻止在思考中采样到结束符，auto 仅针对提供工具的请求
+    #[arg(long,default_value="off",num_args=0..=1,default_missing_value="on",value_parser=strict_mode,value_name="auto|on|off")]
+    strict_thinking: StrictThinking,
+    /// 思考预算用完时的结束文本，以 </think> 结尾
+    #[arg(long,value_parser=ending)]
+    thinking_end_text: Option<String>,
+}
+impl Generation {
+    pub fn prepare(&self, config: Config) -> Result<(Model, Defaults)> {
+        let model = Model::prepare(config)?;
+        let defaults = self.defaults(model.family())?;
+        if let Some(text) = &defaults.thinking_end_text {
+            model.validate_thinking_end(text)?;
+        }
+        Ok((model, defaults))
+    }
+
+    pub fn defaults(&self, family: Family) -> Result<Defaults> {
+        let mut d = Defaults::for_family(family);
+        for option in &self.sampling_default {
+            d.set_sampling(option)?;
+        }
+        d.effort = self.reasoning_effort;
+        d.default_effort = self.default_reasoning_effort;
+        d.strict = self.strict_thinking;
+        d.thinking_budget = self.thinking_token_budget;
+        d.thinking_end_text = self.thinking_end_text.clone();
+        Ok(d)
     }
 }
 
@@ -105,6 +174,8 @@ impl Input {
 pub struct Run {
     #[command(flatten)]
     engine: EngineArgs,
+    #[command(flatten)]
+    generation: Generation,
     #[command(flatten)]
     input: Input,
     /// 只处理输入，打印 token ID 和数量，不创建设备或运行模型
@@ -119,6 +190,9 @@ pub struct Run {
 pub struct EngineArgs {
     #[command(flatten)]
     source: Source,
+    /// 用本地 Jinja 文件覆盖模型的对话模板
+    #[arg(long)]
+    chat_template_file: Option<PathBuf>,
     /// 同一模型最大并发宽度
     #[arg(long,default_value_t=4,value_parser=clap::value_parser!(u32).range(1..=64))]
     lanes: u32,
@@ -178,6 +252,7 @@ impl EngineArgs {
     pub fn config(self) -> Result<Config> {
         let mut config = self.source.config();
         config.lanes = self.lanes;
+        config.chat_template_file = self.chat_template_file;
         config.memory_bytes = mib(self.max_memory_mib)?;
         if let Some(n) = self.ssd_mib {
             config.disk_bytes = mib(n)?;
@@ -244,7 +319,7 @@ pub fn models() -> Result<()> {
     write(models.into())
 }
 pub fn validate(input: Input) -> Result<()> {
-    let calls = input.read()?;
+    let calls = input.parse(&input.read()?, &Defaults::default())?;
     for (i, c) in calls.iter().enumerate() {
         bq_engine::validate_request(&c.request).with_context(|| format!("request {i}"))?;
     }
@@ -294,13 +369,15 @@ fn process(engine: &Engine, call: Call, index: Option<usize>, stats: bool) -> Re
 }
 
 pub fn run(args: Run) -> Result<()> {
-    let calls = args.input.read()?;
+    let config = args.engine.config()?;
+    let lanes = config.lanes;
+    let body = args.input.read()?;
+    let (model, defaults) = args.generation.prepare(config)?;
+    let calls = args.input.parse(&body, &defaults)?;
+    drop(body);
     for (i, c) in calls.iter().enumerate() {
         bq_engine::validate_request(&c.request).with_context(|| format!("request {i}"))?;
     }
-    let config = args.engine.config()?;
-    let lanes = config.lanes;
-    let model = Model::prepare(config)?;
     if args.tokenize_only {
         for (index, c) in calls.iter().enumerate() {
             let ids = model.tokenize(&c.request)?;

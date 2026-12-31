@@ -270,7 +270,7 @@ impl Device {
             self.storage
                 .ids
                 .write_at(n * 4, &lane.job().prompt[lane.pos..end]);
-            if end == lane.req.input {
+            if end == lane.prefill_end && !lane.replaying {
                 last.push(n + c.rows - 1);
                 policies.push(lane.policy());
             }

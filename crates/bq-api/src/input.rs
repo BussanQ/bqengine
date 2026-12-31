@@ -211,6 +211,9 @@ fn message(v: &Value) -> Result<Message> {
     }
     match &v["content"] {
         Value::Null if role == Role::Assistant => {}
+        Value::Null if matches!(role, Role::System | Role::Developer) && v["tools"].is_array() => {
+            parts.push(Part::Text(String::new()))
+        }
         Value::String(text) => parts.push(Part::Text(text.clone())),
         Value::Array(a) => {
             for b in a {
@@ -308,44 +311,100 @@ fn conversation(p: Protocol, v: &Value) -> Result<Input> {
     );
     Ok(Input::Chat(messages))
 }
-fn tools(p: Protocol, v: &Value) -> Result<Vec<Tool>> {
-    if v["tools"].is_null() {
-        return Ok(vec![]);
+fn tools(p: Protocol, v: &Value, r: &mut Request) -> Result<()> {
+    // Re-declaration across messages replaces the definition in its
+    // original slot. A duplicate inside a single list is an input error.
+    let mut declarations = vec![(None, v)];
+    if p == Protocol::Chat {
+        let mut leading = true;
+        for (i, m) in array(v, "messages")?.iter().enumerate() {
+            if matches!(m["role"].as_str(), Some("system" | "developer")) {
+                if m.get("tools").is_some() {
+                    declarations.push(((!leading).then_some(i), m));
+                }
+            } else {
+                leading = false;
+            }
+        }
     }
-    let mut result = vec![];
-    for t in array(v, "tools")? {
-        let (f, k) = match p {
-            Protocol::Chat => {
-                ensure!(
-                    t["type"] == "function",
-                    "only local function tools are supported"
-                );
-                (&t["function"], "parameters")
+    let mut slots = std::collections::HashMap::new();
+    for (at, message) in declarations {
+        if message["tools"].is_null() {
+            continue;
+        }
+        let mut seen = HashSet::new();
+        let mut raw = vec![];
+        for t in array(message, "tools")? {
+            object(t)?;
+            let kind = if p == Protocol::Messages {
+                "custom"
+            } else {
+                "function"
+            };
+            ensure!(
+                t["type"].is_null() || t["type"] == kind,
+                "only local function tools are supported"
+            );
+            let entry = if p == Protocol::Chat {
+                if t["type"].is_null() {
+                    let mut normalized = json!({"type":"function"});
+                    for (key, value) in t.as_object().unwrap() {
+                        if key != "type" {
+                            normalized[key] = value.clone();
+                        }
+                    }
+                    normalized
+                } else {
+                    t.clone()
+                }
+            } else {
+                let mut function = json!({});
+                for key in ["name", "description", "parameters", "strict"] {
+                    let field = if p == Protocol::Messages && key == "parameters" {
+                        "input_schema"
+                    } else {
+                        key
+                    };
+                    if let Some(value) = t.get(field) {
+                        function[key] = value.clone();
+                    } else if field == "input_schema" {
+                        function[key] = json!({});
+                    }
+                }
+                json!({"type":"function","function":function})
+            };
+            let function = &entry["function"];
+            let name = required(function, "name")?.to_owned();
+            ensure!(seen.insert(name.clone()), "duplicate tool {name}");
+            let params = if function["parameters"].is_null() {
+                json!({})
+            } else {
+                function["parameters"].clone()
+            };
+            ensure!(
+                params.is_object(),
+                "tool parameters must describe an object"
+            );
+            let tool = Tool {
+                name: name.clone(),
+                description: opt(function, "description")?.unwrap_or_default(),
+                parameters: params,
+                strict: opt(function, "strict")?.unwrap_or(false),
+            };
+            let i = *slots.entry(name).or_insert(r.tools.len());
+            if i == r.tools.len() {
+                r.tools.push(tool);
+            } else {
+                r.tools[i] = tool;
             }
-            Protocol::Responses => {
-                ensure!(t["type"] == "function", "only function tools are supported");
-                (t, "parameters")
-            }
-            Protocol::Messages => {
-                ensure!(
-                    t["type"].is_null() || t["type"] == "custom",
-                    "only custom tools are supported"
-                );
-                (t, "input_schema")
-            }
-        };
-        result.push(Tool {
-            name: required(f, "name")?.into(),
-            description: opt(f, "description")?.unwrap_or_default(),
-            parameters: f
-                .get(k)
-                .cloned()
-                .unwrap_or_else(|| json!({"type":"object"})),
-        });
+            raw.push(entry);
+        }
+        if !raw.is_empty() {
+            r.tool_declarations.push((at, raw));
+        }
     }
-    Ok(result)
+    Ok(())
 }
-
 fn choice(v: &Value) -> Result<ToolChoice> {
     let c = &v["tool_choice"];
     if c.is_null() {
@@ -403,38 +462,93 @@ fn schema(p: Protocol, v: &Value) -> Result<Option<Value>> {
 }
 
 fn reasoning(p: Protocol, v: &Value, r: &mut Request) -> Result<()> {
-    let fields = match p {
-        Protocol::Chat => vec![
-            v.get("reasoning_effort"),
-            v.pointer("/chat_template_kwargs/reasoning_effort"),
-        ],
-        Protocol::Responses => vec![v.pointer("/reasoning/effort")],
-        Protocol::Messages => vec![v.pointer("/output_config/effort")],
+    if !v["chat_template_kwargs"].is_null() {
+        r.chat_template_kwargs = v["chat_template_kwargs"]
+            .as_object()
+            .context("chat_template_kwargs must be an object")?
+            .clone();
+        for reserved in [
+            "add_generation_prompt",
+            "chat_template",
+            "continue_final_message",
+            "conversation",
+            "documents",
+            "messages",
+            "return_dict",
+            "tokenize",
+            "tools",
+        ] {
+            ensure!(
+                !r.chat_template_kwargs.contains_key(reserved),
+                "chat_template_kwargs cannot set {reserved}"
+            );
+        }
+        for field in ["reasoning_effort", "enable_thinking", "preserve_thinking"] {
+            r.chat_template_kwargs.remove(field);
+        }
+    }
+    let protocol_effort = match p {
+        Protocol::Chat => opt::<String>(v, "reasoning_effort")?,
+        Protocol::Responses => opt::<String>(&v["reasoning"], "effort")?,
+        Protocol::Messages => opt::<String>(&v["output_config"], "effort")?,
     };
-    for value in fields.into_iter().flatten().filter(|v| !v.is_null()) {
-        let effort = if value == "off" {
-            ReasoningEffort::None
-        } else {
-            serde_json::from_value(value.clone()).context("invalid reasoning effort")?
-        };
+    if p == Protocol::Messages {
         ensure!(
-            r.reasoning_effort.is_none_or(|existing| existing == effort),
-            "conflicting reasoning effort"
+            v["output_config"].is_null() || v["output_config"].is_object(),
+            "output_config must be an object"
         );
-        r.reasoning_effort = Some(effort);
+        ensure!(
+            protocol_effort
+                .as_deref()
+                .is_none_or(|effort| matches!(effort, "low" | "medium" | "high" | "xhigh" | "max")),
+            "invalid output_config.effort"
+        );
+    }
+    let template_effort = opt::<String>(&v["chat_template_kwargs"], "reasoning_effort")?;
+    let parse = |value: Option<String>| value.as_deref().map(crate::effort).transpose();
+    r.reasoning_effort = parse(template_effort)?.or(parse(protocol_effort)?);
+    if p == Protocol::Messages && v["thinking"].is_null() {
+        r.reasoning_effort = Some(ReasoningEffort::None);
     }
     r.thinking_budget = match opt::<i64>(v, "thinking_token_budget")? {
         Some(-1) | None => None,
         Some(v) => Some(v.try_into().context("invalid thinking_token_budget")?),
     };
+    r.preserve_thinking = opt::<bool>(&v["chat_template_kwargs"], "preserve_thinking")?
+        .or(opt(v, "preserve_thinking")?);
+    if p == Protocol::Messages
+        && v.pointer("/context_management/edits")
+            .and_then(Value::as_array)
+            .is_some_and(|edits| {
+                edits
+                    .iter()
+                    .any(|e| e["type"] == "clear_thinking_20251015" && e["keep"] == "all")
+            })
+    {
+        r.preserve_thinking = Some(true);
+    }
     if p == Protocol::Messages && !v["thinking"].is_null() {
+        if let Some(display) = opt::<String>(&v["thinking"], "display")? {
+            ensure!(
+                v["thinking"]["type"] != "disabled",
+                "thinking.display requires thinking"
+            );
+            r.omit_thinking = match display.as_str() {
+                "summarized" => false,
+                "omitted" | "updates" => true,
+                _ => bail!("invalid thinking.display"),
+            };
+        }
         match required(&v["thinking"], "type")? {
             "disabled" => r.reasoning_effort = Some(ReasoningEffort::None),
             "enabled" => {
-                r.thinking_budget = Some(
-                    opt(&v["thinking"], "budget_tokens")?
-                        .context("thinking requires budget_tokens")?,
+                let budget = opt::<u32>(&v["thinking"], "budget_tokens")?
+                    .context("thinking requires budget_tokens")?;
+                ensure!(
+                    budget >= 1024,
+                    "thinking.budget_tokens must be at least 1024"
                 );
+                r.thinking_budget = Some(budget);
                 r.reasoning_effort.get_or_insert(ReasoningEffort::High);
             }
             "adaptive" => {
@@ -443,9 +557,13 @@ fn reasoning(p: Protocol, v: &Value, r: &mut Request) -> Result<()> {
             _ => bail!("unknown thinking mode"),
         }
     }
-    if let Some(enable) =
-        opt::<bool>(&v["chat_template_kwargs"], "enable_thinking")?.or(opt(v, "enable_thinking")?)
-    {
+    let nested = opt::<bool>(&v["chat_template_kwargs"], "enable_thinking")?;
+    let top = opt::<bool>(v, "enable_thinking")?;
+    ensure!(
+        nested.is_none() || top.is_none() || nested == top,
+        "conflicting enable_thinking"
+    );
+    if let Some(enable) = nested.or(top) {
         ensure!(
             r.reasoning_effort
                 .is_none_or(|x| (x != ReasoningEffort::None) == enable),
@@ -460,7 +578,7 @@ fn reasoning(p: Protocol, v: &Value, r: &mut Request) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn parse(protocol: Protocol, v: &Value) -> Result<Call> {
+pub(super) fn parse(protocol: Protocol, v: &Value, defaults: &crate::Defaults) -> Result<Call> {
     object(v)?;
     ensure!(
         opt::<usize>(v, "n")?.unwrap_or(1) == 1,
@@ -471,7 +589,6 @@ pub(super) fn parse(protocol: Protocol, v: &Value) -> Result<Call> {
         "audio",
         "prediction",
         "suffix",
-        "parallel_tool_calls",
         "logprobs",
         "top_logprobs",
     ] {
@@ -504,24 +621,33 @@ pub(super) fn parse(protocol: Protocol, v: &Value) -> Result<Call> {
     if let Some(n) = limits.into_iter().next() {
         r.max_tokens = n;
     }
-    macro_rules! field {
-        ($k:ident) => {
-            if let Some(x) = opt(v, stringify!($k))? {
-                r.sampling.$k = x;
-            }
-        };
-    }
-    field!(temperature);
-    field!(top_p);
-    field!(top_k);
-    field!(min_p);
-    field!(seed);
-    field!(presence_penalty);
-    field!(frequency_penalty);
-    field!(repetition_penalty);
-    r.tools = tools(protocol, v)?;
+    tools(protocol, v, &mut r)?;
     r.tool_choice = choice(v)?;
+    r.parallel_tool_calls = if protocol == Protocol::Messages {
+        !opt::<bool>(&v["tool_choice"], "disable_parallel_tool_use")?.unwrap_or(false)
+    } else {
+        opt(v, "parallel_tool_calls")?.unwrap_or(true)
+    };
+    if matches!(r.tool_choice, ToolChoice::Named(_)) {
+        r.parallel_tool_calls = false;
+    }
     r.json_schema = schema(protocol, v)?;
+    if r.json_schema.is_some() {
+        r.response_format = Some(match protocol {
+            Protocol::Chat => v["response_format"].clone(),
+            Protocol::Responses if v["text"]["format"]["type"] == "json_object" => {
+                json!({"type":"json_object"})
+            }
+            Protocol::Responses => {
+                let mut format = v["text"]["format"].clone();
+                format.as_object_mut().unwrap().shift_remove("type");
+                json!({"type":"json_schema","json_schema":format})
+            }
+            Protocol::Messages => {
+                json!({"type":"json_schema","json_schema":{"schema":r.json_schema,"strict":true}})
+            }
+        });
+    }
     r.cache_salt = opt(v, "cache_salt")?.unwrap_or_default();
     r.report_progress = opt(v, "return_progress")?.unwrap_or(false);
     r.ignore_eos = opt(v, "ignore_eos")?.unwrap_or(false);
@@ -540,6 +666,7 @@ pub(super) fn parse(protocol: Protocol, v: &Value) -> Result<Call> {
         _ => return Err(anyhow!("expected stop string or list")),
     };
     reasoning(protocol, v, &mut r)?;
+    defaults.apply(protocol, v, &mut r)?;
     r.validate()?;
     Ok(Call {
         protocol,

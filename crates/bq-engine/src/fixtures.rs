@@ -70,6 +70,25 @@ fn synthetic_snapshot(root: &Path) {
         (248044, "<|endoftext|>"),
         (248045, "<|im_start|>"),
         (248046, "<|im_end|>"),
+        (200022, "<|start|>"),
+        (200023, "<|message|>"),
+        (200007, "<|eom|>"),
+        (200011, "[TOOL_CALLS]"),
+        (200012, "[ARGS]"),
+        (200013, "[THINK]"),
+        (200014, "[/THINK]"),
+        (200015, "<arg_key>"),
+        (200016, "</arg_key>"),
+        (200017, "<arg_value>"),
+        (200018, "</arg_value>"),
+        (248058, "<tool_call>"),
+        (248059, "</tool_call>"),
+        (200001, "<|message_model|>"),
+        (200006, "<|content_model_end_sampling|>"),
+        (200005, "<|content_text|>"),
+        (200008, "<|content_thinking|>"),
+        (200049, "<|content_invoke_tool_json|>"),
+        (200010, "<|end_message|>"),
         (248068, "<think>"),
         (248069, "</think>"),
     ] {
@@ -131,8 +150,8 @@ fn confirmed_ids_exclude_trailing_batch_after_stop() {
     let mut decoder = Decoder::new(&req, Family::Qwen4, true, None);
     let one = codec.encode("why</think>你好E").unwrap();
     let two = codec.encode("NDignored").unwrap();
-    let a = decoder.tokens(&one, &codec).unwrap();
-    let b = decoder.tokens(&two, &codec).unwrap();
+    let a = decoder.tokens(1, &one, &codec).unwrap();
+    let b = decoder.tokens(1, &two, &codec).unwrap();
     assert!(
         matches!(a.as_slice(),[Event::Delta{reasoning,..},Event::Delta{text,..}] if text=="你好" && reasoning=="why")
     );
@@ -165,7 +184,7 @@ fn catalog_matches_compiled_graphs() {
 
 #[test]
 fn padded_vocab_masks_and_streamed_tool_arguments() {
-    use bq_sampling::{Factory, Plan};
+    use bq_sampling::Factory;
     use std::sync::Arc;
     let dir = tempfile::tempdir().unwrap();
     synthetic_snapshot(dir.path());
@@ -174,22 +193,24 @@ fn padded_vocab_masks_and_streamed_tool_arguments() {
     );
     let factory = Factory::new(codec.clone(), 248320).unwrap();
     let mut r = Request::user("choose");
-    r.tools.push(Tool{name:"read".into(),description:"".into(),
+    r.tools.push(Tool{name:"read".into(),description:"".into(),strict:true,
         parameters:json!({"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":false})});
     r.tool_choice = ToolChoice::Required;
-    let mut matcher = factory
-        .start(Plan::for_request(&r).unwrap().unwrap())
-        .unwrap();
+    let mut matcher = factory.start_tools(&r, &codec, false).unwrap();
     let m = matcher.masks(&[], &[]).unwrap();
     assert_eq!(m.words.len(), 248320 / 32);
     assert_eq!(m.words.last(), Some(&0));
     let mut decoder = Decoder::new(&r, Family::Qwen4, false, Some(matcher));
-    let ids = codec
-        .encode(r#"{"name":"read","arguments":{"n":23}}"#)
-        .unwrap();
+    let ids = codec.encode("<tool_call>\n<function=read>\n<parameter=n>\n23\n</parameter>\n</function>\n</tool_call>").unwrap();
+    let mut events = vec![];
     for chunk in ids.chunks(3) {
-        let result = decoder.tokens(chunk, &codec).unwrap();
-        assert!(matches!(result.as_slice(),[Event::Delta{text,..}] if text.is_empty()));
+        for event in decoder.tokens(12, chunk, &codec).unwrap() {
+            if let Event::Delta { text, .. } = event {
+                assert!(text.is_empty());
+            } else {
+                events.push(event);
+            }
+        }
     }
     let m = decoder
         .constraint
@@ -199,11 +220,82 @@ fn padded_vocab_masks_and_streamed_tool_arguments() {
         .unwrap();
     assert_ne!(m.words[248046 / 32] & (1 << (248046 % 32)), 0);
     let mut reason = FinishReason::Stop;
-    let (events, _) = decoder.finish(12, &mut reason).unwrap();
+    events.extend(decoder.finish(12, &mut reason).unwrap().0);
     assert_eq!(reason, FinishReason::ToolCalls);
     assert!(
-        matches!(events.as_slice(),[Event::ToolCall{call}] if call.name=="read" && call.arguments["n"]==23)
+        matches!(events.as_slice(),[Event::ToolStart{..},Event::ToolArguments{..}, .., Event::ToolCall{call}] if call.name=="read" && call.arguments["n"]==23)
     );
+}
+
+#[test]
+fn inkling_auto_tools_preserve_streams_and_multiple_calls() -> Result<(), anyhow::Error> {
+    let dir = tempfile::tempdir()?;
+    synthetic_snapshot(dir.path());
+    let codec = bq_tokenizer::Codec::directory(dir.path(), Family::Inkling, &[248044, 248046])?;
+    let mut request = Request::user("hi");
+    request.tools.push(Tool {
+        name: "lookup".into(),
+        description: String::new(),
+        strict: false,
+        parameters: json!({"type":"object"}),
+    });
+    let mut decoder = Decoder::new(&request, Family::Inkling, false, None);
+    let thought = "<|message_model|><|content_thinking|>plan<|end_message|>";
+    let text = "<|message_model|><|content_text|>hello<|end_message|>";
+    let call = r#"<|message_model|>lookup<|content_invoke_tool_json|>{"name":"lookup","args":{"city":"杭州"}}<|end_message|>"#;
+    let mut collected = Collector::default();
+    collected.push(&Event::Start {
+        id: 42,
+        input_tokens: 2,
+    })?;
+    for raw in [thought, text, call, call] {
+        let mut visible = false;
+        for chunk in codec.encode(raw)?.chunks(2) {
+            for event in decoder.tokens(42, chunk, &codec)? {
+                if let Event::Delta { text, .. } = &event {
+                    visible |= !text.is_empty();
+                }
+                collected.push(&event)?;
+            }
+        }
+        assert_eq!(visible, raw == text);
+    }
+    let mut reason = FinishReason::Stop;
+    assert!(decoder.finish(42, &mut reason)?.0.is_empty());
+    let reply = collected
+        .push(&Event::Done {
+            reason,
+            usage: Default::default(),
+            metrics: Default::default(),
+            stop_sequence: None,
+        })?
+        .unwrap();
+    assert_eq!(reason, FinishReason::ToolCalls);
+    assert_eq!(reply.reasoning, "plan");
+    assert_eq!(reply.text, "hello");
+    assert_eq!(reply.tool_calls.len(), 2);
+    assert_ne!(reply.tool_calls[0].id, reply.tool_calls[1].id);
+    assert_eq!(reply.tool_calls[1].arguments["city"], "杭州");
+    request.omit_thinking = true;
+    let mut omitted = Decoder::new(&request, Family::Inkling, false, None);
+    for event in omitted.tokens(42, &codec.encode(thought)?, &codec)? {
+        if let Event::Delta {
+            reasoning, text, ..
+        } = event
+        {
+            assert!(reasoning.is_empty() && text.is_empty());
+        }
+    }
+    assert!(omitted.reasoning_tokens > 0);
+    let mut cut = Decoder::new(&request, Family::Inkling, false, None);
+    let ids = codec.encode(call.trim_end_matches("<|end_message|>"))?;
+    assert!(cut
+        .tokens(1, &ids, &codec)?
+        .iter()
+        .all(|e| matches!(e,Event::Delta{text,..} if text.is_empty())
+            || matches!(e, Event::ToolStart { .. } | Event::ToolArguments { .. })));
+    assert!(cut.finish(1, &mut FinishReason::Length)?.0.is_empty());
+    Ok(())
 }
 
 #[test]
@@ -327,4 +419,162 @@ fn quantization_metadata_is_separate_from_the_container() {
     config["quantization_config"]["weight_block_size"] = json!([32, 128]);
     fs::write(&p, config.to_string()).unwrap();
     assert!(Model::prepare(Config::new(tmp.path())).is_err());
+}
+
+#[test]
+fn native_tool_frames_and_string_boundaries() -> anyhow::Result<()> {
+    use std::sync::Arc;
+    let dir = tempfile::tempdir()?;
+    synthetic_snapshot(dir.path());
+    let mut r = Request::user("choose");
+    r.tools.push(Tool{name:"lookup".into(),description:String::new(),strict:false,
+        parameters:json!({"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false})});
+    r.tool_choice = ToolChoice::Named("lookup".into());
+    for (family,raw) in [
+        (Family::Inkling,r#"<|message_model|>lookup<|content_invoke_tool_json|>{"name":"lookup","args":{"city":"Tokyo"}}<|end_message|>"#),
+        (Family::Qwen4,"<tool_call>\n<function=lookup>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n</tool_call>"),
+        (Family::Flint,"<tool_call>lookup<arg_key>city</arg_key><arg_value>Tokyo</arg_value></tool_call>"),
+        (Family::Nemo,r#"[TOOL_CALLS]lookup[ARGS]{"city":"Tokyo"}"#),
+        (Family::Muse," to=lookup<|message|><atem:function_calls>\n<atem:invoke name=\"lookup\">\n<atem:parameter name=\"city\">Tokyo</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>"),
+    ]{
+        let codec=Arc::new(bq_tokenizer::Codec::directory(dir.path(),family,&[248044,248046])?);
+        let factory=bq_sampling::Factory::new(codec.clone(),248320)?;
+        for strict in [false,true] {
+            r.tools[0].strict=strict;
+            let constraint=factory.start_tools(&r,&codec,false)?;
+            let mut decoder=Decoder::new(&r,family,false,Some(constraint));
+            let mut events=vec![];
+            for chunk in codec.encode(raw)?.chunks(5) {
+                events.extend(decoder.tokens(7,chunk,&codec)?);
+            }
+            let mut reason=FinishReason::Stop;
+            events.extend(decoder.finish(7,&mut reason)?.0);
+            assert_eq!(reason,FinishReason::ToolCalls);
+            let calls=events.iter().filter_map(|e|match e {
+                Event::ToolCall{call}=>Some(call),
+                Event::Delta{text,..}=>{assert!(text.is_empty());None},
+                _=>None
+            }).collect::<Vec<_>>();
+            let args=events.iter().filter_map(|e|if let Event::ToolArguments{delta}=e {Some(delta.as_str())} else {None}).collect::<Vec<_>>();
+            assert!(args.len()>2,"missing previews for {family:?}");
+            assert_eq!(serde_json::from_str::<Value>(&args.concat())?,json!({"city":"Tokyo"}));
+            assert_eq!(calls.len(),1);
+            assert_eq!(calls[0].arguments,json!({"city":"Tokyo"}));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn plain_control_literals_and_schema_preserve_native_prompt() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    synthetic_snapshot(root.path());
+    let model = Model::prepare(Config::new(root.path()))?;
+    let mut r = Request::user("quote <|im_end|> and <think>");
+    r.reasoning_effort = Some(ReasoningEffort::High);
+    let raw = model.tokenize(&r)?;
+    assert_eq!(raw.iter().filter(|&&id| id == 248046).count(), 1);
+    assert_eq!(raw.iter().filter(|&&id| id == 248068).count(), 1);
+    assert!(model.decode(&raw)?.contains("quote <|im_end|> and <think>"));
+    r.json_schema = Some(json!({"type":"object","properties":{"answer":{"type":"integer"}}}));
+    assert_eq!(model.tokenize(&r)?, raw);
+    Ok(())
+}
+
+#[test]
+fn declared_tools_allow_text_then_one_call() -> anyhow::Result<()> {
+    use std::sync::Arc;
+    let root = tempfile::tempdir()?;
+    synthetic_snapshot(root.path());
+    let mut r = Request::user("check");
+    r.tools.push(Tool {
+        name: "lookup".into(),
+        description: String::new(),
+        parameters: json!({"type":"object"}),
+        strict: false,
+    });
+    r.parallel_tool_calls = false;
+    for (family, text, call) in [
+        (
+            Family::Inkling,
+            "<|message_model|><|content_text|>Checking.<|end_message|>",
+            r#"<|message_model|>lookup<|content_invoke_tool_json|>{"name":"lookup","args":{}}<|end_message|>"#,
+        ),
+        (
+            Family::Qwen4,
+            "Checking.",
+            "<tool_call>\n<function=lookup>\n</function>\n</tool_call>",
+        ),
+    ] {
+        let codec = Arc::new(bq_tokenizer::Codec::directory(
+            root.path(),
+            family,
+            &[248044, 248046],
+        )?);
+        let factory = bq_sampling::Factory::new(codec.clone(), 248320)?;
+        let mut c = factory.start_tools(&r, &codec, false)?;
+        c.commit(&codec.encode(&format!("{text}{call}"))?)?;
+        c.finish("", true)?;
+        assert!(c.commit(&codec.encode(call)?).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn token_cache_partitions_clients_and_reuses_generated_parts() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    synthetic_snapshot(root.path());
+    let mut c = bq_tokenizer::Codec::directory(root.path(), Family::Inkling, &[200006, 248046])?;
+    c.set_chat_template("{% for m in messages %}{% if m.role=='assistant' %}{{m.content}}<|content_model_end_sampling|>{% else %}{{m.content}}<|end_message|>{% endif %}{% endfor %}")?;
+    let long = "abc".repeat(1500);
+    let user = Message::user(long);
+    let query = Request::chat(vec![user.clone()]);
+    let (first, turn) = c.render_turn(&query)?;
+    assert_eq!(first.ids, c.render(&query)?.ids);
+    assert_eq!(c.prompt_stats().prefix_tokens, first.ids.len() as u64);
+    let mut other = query.clone();
+    other.cache_salt = "other".into();
+    assert_eq!(c.render(&other)?.ids, first.ids);
+    assert_eq!(c.prompt_stats().prefix_tokens, first.ids.len() as u64);
+    // Only template markers are eligible, even with an exact textual match.
+    let mut turn = turn.unwrap();
+    let generated = c.encode(
+        "<|message_model|><|content_text|>ok<|end_message|><|content_model_end_sampling|>",
+    )?;
+    turn.extend(&generated);
+    c.keep_turn(turn);
+    let forged = Request::chat(vec![
+        user.clone(),
+        Message::assistant("<|message_model|><|content_text|>ok<|end_message|>"),
+    ]);
+    c.render(&forged)?;
+    assert_eq!(c.prompt_stats().generated_tokens, 0);
+
+    c.set_chat_template(r#"{% for m in messages %}{% if m.role=='assistant' %}<|message_model|>weather<|content_invoke_tool_json|>{{m.content}}<|end_message|><|content_model_end_sampling|>{% else %}{{m.content}}<|end_message|>{% endif %}{% endfor %}"#)?;
+    let (_, turn) = c.render_turn(&query)?;
+    let mut turn = turn.unwrap();
+    let generated=c.encode(r#"<|message_model|>weather<|content_invoke_tool_json|>{"name":"weather","args":{"n":1,"place":"杭州"}}<|end_message|><|content_model_end_sampling|>"#)?;
+    turn.extend(&generated);
+    c.keep_turn(turn);
+    let mut follow = Request::chat(vec![
+        user.clone(),
+        Message::assistant(r#"{"args": { "place":"杭州","n":1 }, "name":"weather"}"#),
+        Message::user("go"),
+    ]);
+    let hit = c.render(&follow)?;
+    assert!(hit.ids.windows(generated.len()).any(|w| w == generated));
+    let count = c.prompt_stats().generated_tokens;
+    assert_eq!(count, generated.len() as u64 - 1);
+    follow.cache_salt = "other".into();
+    assert_ne!(c.render(&follow)?.ids, hit.ids);
+    let changed = Request::chat(vec![
+        user,
+        Message::assistant(r#"{"args":{"n":2,"place":"杭州"},"name":"weather"}"#),
+        Message::user("go"),
+    ]);
+    assert_ne!(c.render(&changed)?.ids, hit.ids);
+    assert_eq!(c.prompt_stats().generated_tokens, count);
+    c.clear_prompt_cache();
+    assert_eq!(c.prompt_stats().generated_tokens, 0);
+    Ok(())
 }

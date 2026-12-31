@@ -25,16 +25,35 @@ pub struct Model {
 struct Frontend {
     info: Info,
     codec: Arc<Codec>,
-    grammar: Mutex<Option<Factory>>,
+    grammar: Mutex<Option<Arc<Factory>>>,
     media: MediaLimits,
 }
 
 pub(crate) struct Pending {
+    pub turn: Option<bq_tokenizer::OpenTurn>,
     pub job: Job,
     pub decoder: Decoder,
 }
 
+fn thinking_prefix(codec: &Codec, text: &str) -> Result<Vec<u32>> {
+    let prefix = text
+        .strip_suffix("</think>")
+        .context("expected </think> at the end of thinking_end_text")?;
+    let ids = codec.encode(prefix)?;
+    ensure!(
+        !ids.iter()
+            .any(|&id| codec.is_control(id) || codec.is_stop(id)),
+        "unexpected control token in thinking end text"
+    );
+    ensure!(ids.len() < 64, "thinking end text exceeds 64 tokens");
+    Ok(ids)
+}
+
 impl Model {
+    pub fn validate_thinking_end(&self, text: &str) -> Result<()> {
+        thinking_prefix(&self.frontend.codec, text).map(|_| ())
+    }
+
     pub fn prepare(config: Config) -> Result<Self> {
         config.validate()?;
         let assembly = config.files.resolve()?;
@@ -53,7 +72,7 @@ impl Model {
             assembly.family.name() == info.family,
             "model family changed during resolution"
         );
-        let codec = match &assembly.tokenizer {
+        let mut codec = match &assembly.tokenizer {
             TokenizerSource::Gguf(path) => {
                 Codec::gguf(&bq_formats::Gguf::open(path)?, assembly.family, &info.stops)?
             }
@@ -63,6 +82,14 @@ impl Model {
             codec.vocab_size() <= info.vocabulary as usize,
             "tokenizer exceeds model vocabulary"
         );
+        if let Some(path) = &config.chat_template_file {
+            ensure!(
+                path.metadata()?.len() <= 2 << 20,
+                "chat template exceeds 2 MiB"
+            );
+            codec.set_chat_template(&std::fs::read_to_string(path)?)?;
+        }
+        codec.configure_prompt_cache(info.context as usize, config.lanes as usize);
         let frontend = Arc::new(Frontend {
             info,
             codec: Arc::new(codec),
@@ -144,29 +171,30 @@ fn resolve_output_limit(r: &mut Request, prompt: usize, context: u32) -> Result<
         "prompt leaves no output space in context of {context} tokens"
     );
     let available = context - prompt as u32;
-    if r.max_tokens > available {
-        // Keep an explicit thinking budget's share when a requested limit
-        // exceeds the window. The default has no requested ratio to preserve.
-        if let Some(budget) = r.thinking_budget {
-            let n = u64::from(available);
-            let b = u64::from(budget);
-            r.thinking_budget = Some(if r.max_tokens == u32::MAX {
-                budget.min(available - 1)
-            } else {
-                (b * n / u64::from(r.max_tokens).min(b + n)) as u32
-            });
-        }
-        r.max_tokens = available;
-    }
+    let requested = r.max_tokens;
+    r.max_tokens = requested.min(available);
+    // Preserve the requested fraction if the context shortened the answer.
+    // A budget beyond the actual limit has no cutoff.
+    r.thinking_budget = r.thinking_budget.and_then(|budget| {
+        let n = u64::from(r.max_tokens);
+        let b = u64::from(budget);
+        let cap = if requested == u32::MAX {
+            b
+        } else {
+            b * n / u64::from(requested).min(b + n)
+        };
+        (cap < n).then_some(cap as u32)
+    });
     Ok(())
 }
 
 impl Frontend {
-    fn render(&self, r: &mut Request, plan: Option<&Plan>) -> Result<(Rendered, Embeddings)> {
+    fn render(
+        &self,
+        r: &mut Request,
+    ) -> Result<(Rendered, Embeddings, Option<bq_tokenizer::OpenTurn>)> {
         let media = Prepared::from_request(r, self.codec.family, self.info.vision, self.media)?;
-        let mut rendered = self
-            .codec
-            .render(r, plan.map(Plan::instruction).as_deref())?;
+        let (mut rendered, turn) = self.codec.render_turn(r)?;
         let embeddings = media.attach(&mut rendered, &self.codec)?;
         ensure!(!rendered.ids.is_empty(), "empty encoded prompt");
         ensure!(
@@ -177,12 +205,17 @@ impl Frontend {
                 .all(|&id| id < self.info.vocabulary && self.codec.piece(id).is_ok()),
             "token id outside tokenizer vocabulary"
         );
-        Ok((rendered, embeddings))
+        let turn = if embeddings.spans.is_empty() {
+            turn
+        } else {
+            None
+        };
+        Ok((rendered, embeddings, turn))
     }
     fn tokenize(&self, r: &Request) -> Result<Vec<u32>> {
         r.validate()?;
-        let plan = Plan::for_request(r)?;
-        Ok(self.render(&mut r.clone(), plan.as_ref())?.0.ids)
+        Plan::for_request(r)?;
+        Ok(self.render(&mut r.clone())?.0.ids)
     }
     // Reserve enough staging for a producer before rasterization. Actual
     // RGB length replaces this upper bound as soon as preparation succeeds.
@@ -220,17 +253,26 @@ impl Frontend {
     fn job(&self, mut r: Request, context: u32) -> Result<(Pending, usize)> {
         r.validate()?;
         let plan = Plan::for_request(&r)?;
-        let (rendered, embeddings) = self.render(&mut r, plan.as_ref())?;
+        let (rendered, embeddings, turn) = self.render(&mut r)?;
         resolve_output_limit(&mut r, rendered.ids.len(), context)?;
-        let constraint = if let Some(plan) = plan {
+        let constraint = if r.constrained() {
             let mut lock = self
                 .grammar
                 .lock()
                 .map_err(|_| anyhow::anyhow!("constraint factory unavailable"))?;
             if lock.is_none() {
-                *lock = Some(Factory::new(self.codec.clone(), self.info.vocabulary)?);
+                *lock = Some(Arc::new(Factory::new(
+                    self.codec.clone(),
+                    self.info.vocabulary,
+                )?));
             }
-            Some(lock.as_ref().unwrap().start(plan)?)
+            let factory = Arc::clone(lock.as_ref().unwrap());
+            drop(lock);
+            Some(if !matches!(r.input, Input::Chat(_)) {
+                factory.start(plan.context("missing schema")?)?
+            } else {
+                factory.start_tools(&r, &self.codec, rendered.thinking)?
+            })
         } else {
             None
         };
@@ -275,7 +317,10 @@ impl Frontend {
             ignore_eos: r.ignore_eos,
             ..Job::default()
         };
-        if let Some(tokens) = r.thinking_budget {
+        let strict = r.strict_thinking && rendered.thinking && !r.constrained() && !r.ignore_eos;
+        let can_think = rendered.thinking
+            || (matches!(r.input, Input::Chat(_)) && !self.codec.family.is_qwen());
+        if (can_think && r.thinking_budget.is_some()) || strict {
             ensure!(
                 matches!(r.input, Input::Chat(_)),
                 "thinking budget requires chat input"
@@ -294,9 +339,26 @@ impl Frontend {
                 Family::Nemo => ("[THINK]", "[/THINK]", "[TOOL_CALLS]"),
                 _ => ("<think>", "</think>", "<tool_call>"),
             };
-            job.budget = tokens;
+            job.strict_thinking = strict;
+            job.budget = r
+                .thinking_budget
+                .unwrap_or(r.max_tokens)
+                .max(u32::from(self.codec.family == Family::Nemo));
             job.thinking_end = self.codec.encode(end)?;
-            job.also_ends = self.codec.token_id(alt).unwrap_or(self.codec.eos());
+            if let Some(text) = &r.thinking_end_text {
+                let mut ids = thinking_prefix(&self.codec, text)?;
+                ids.extend(job.thinking_end);
+                job.thinking_end = ids;
+            }
+            job.also_ends = if r.uses_tools()
+                && (self.codec.family.is_qwen() || self.codec.family == Family::Nemo)
+            {
+                self.codec
+                    .token_id(alt)
+                    .unwrap_or(*job.thinking_end.last().unwrap())
+            } else {
+                *job.thinking_end.last().unwrap()
+            };
             job.thinking_returns = matches!(self.codec.family, Family::Inkling | Family::Muse);
             job.thinking_header = self.codec.family == Family::Muse;
             if !rendered.thinking || job.thinking_returns {
@@ -305,7 +367,7 @@ impl Frontend {
         }
         let bytes =
             job.pixels.len() + 4 * job.prompt.len() + std::mem::size_of_val(job.images.as_slice());
-        Ok((Pending { job, decoder }, bytes))
+        Ok((Pending { job, decoder, turn }, bytes))
     }
 }
 
@@ -322,6 +384,9 @@ impl Engine {
     }
     pub async fn open_async(config: Config) -> Result<Self> {
         tokio::task::spawn_blocking(move || Self::open(config)).await?
+    }
+    pub fn family(&self) -> Family {
+        self.frontend.codec.family
     }
     pub fn name(&self) -> &str {
         &self.frontend.info.name

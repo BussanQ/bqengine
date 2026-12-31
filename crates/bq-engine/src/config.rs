@@ -50,6 +50,7 @@ impl Residency {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub files: ModelFiles,
+    pub chat_template_file: Option<PathBuf>,
     /// Zero selects the maximum context the memory plan and model allow.
     pub context: u32,
     pub lanes: u32,
@@ -82,6 +83,7 @@ impl Config {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             files: ModelFiles::new(path),
+            chat_template_file: None,
             context: 0,
             lanes: 4,
             queue: QueueLimits::default(),

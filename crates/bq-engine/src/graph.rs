@@ -14,6 +14,7 @@ use std::{
 };
 
 struct Lane {
+    turn: Option<bq_tokenizer::OpenTurn>,
     since: Instant,
     decoder: Decoder,
     input: u32,
@@ -69,10 +70,13 @@ impl Graph {
             }
             SignalKind::Progress => out.push((id, Ok(Event::Progress { processed: s.count }))),
             SignalKind::Tokens => {
+                if let Some(turn) = &mut lane.turn {
+                    turn.extend(&s.tokens);
+                }
                 if lane.metrics.first_token_ms.is_none() {
                     lane.metrics.first_token_ms = Some(elapsed(lane.since));
                 }
-                for event in lane.decoder.tokens(&s.tokens, &self.codec)? {
+                for event in lane.decoder.tokens(id, &s.tokens, &self.codec)? {
                     out.push((id, Ok(event)));
                 }
                 if lane.decoder.matched && !lane.stopped {
@@ -99,6 +103,14 @@ impl Graph {
                     _ => bail!("unknown completion reason"),
                 };
                 let (tail, stop_sequence) = lane.decoder.finish(id, &mut reason)?;
+                if matches!(reason, FinishReason::Stop | FinishReason::ToolCalls)
+                    && !lane.stopped
+                    && stop_sequence.is_none()
+                {
+                    if let Some(turn) = lane.turn.take() {
+                        self.codec.keep_turn(turn);
+                    }
+                }
                 out.extend(tail.into_iter().map(|event| (id, Ok(event))));
                 let mut metrics = lane.metrics;
                 metrics.elapsed_ms = elapsed(lane.since);
@@ -153,7 +165,12 @@ impl Backend<Pending> for Graph {
     fn submit(&mut self, request: Submission<Pending>) -> Result<()> {
         let Submission {
             id,
-            job: Pending { mut job, decoder },
+            job:
+                Pending {
+                    mut job,
+                    decoder,
+                    turn,
+                },
             since,
             deadline,
         } = request;
@@ -174,6 +191,7 @@ impl Backend<Pending> for Graph {
         self.lanes.insert(
             id,
             Lane {
+                turn,
                 since,
                 decoder,
                 input,
@@ -213,6 +231,7 @@ impl Backend<Pending> for Graph {
     }
     fn status(&mut self) -> Result<Status> {
         let s = self.runtime.counters()?;
+        let tokens = self.codec.prompt_stats();
         Ok(Status {
             model: self.assembly.family.name().into(),
             family: self.assembly.family.name().into(),
@@ -226,6 +245,11 @@ impl Backend<Pending> for Graph {
             cancelled: s.cancelled,
             failed: s.failed,
             timeouts: s.timeouts,
+            suspensions: s.suspensions,
+            resumptions: s.resumptions,
+            replayed_tokens: s.replayed_tokens,
+            tokenizer_prefix_tokens: tokens.prefix_tokens,
+            reused_turn_tokens: tokens.generated_tokens,
             cache_hits: s.hits,
             reused_tokens: s.reused,
             reused_disk_tokens: s.disk_tokens,
@@ -254,6 +278,7 @@ impl Backend<Pending> for Graph {
         self.settle()?;
         // The persistent tier holds its lock as long as the graph is alive.
         // Close it before removing its own records. Keep the same context on reopen.
+        self.codec.clear_prompt_cache();
         let close = self.runtime.close(true);
         self.options.context = self.context;
         self.runtime = bq_models::open(&self.options)?;

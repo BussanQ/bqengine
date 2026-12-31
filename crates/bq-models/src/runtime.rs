@@ -58,9 +58,10 @@ struct Core {
     cache: Cache,
     budget: Budget,
     spill: bool,
+    exhausted: Option<u64>,
     options: Options,
     last_idle: Instant,
-    next_gpu: Instant,
+    throttle: scheduler::Throttle,
     last_launch: Instant,
     scheduler: Scheduler,
 }
@@ -144,6 +145,7 @@ pub fn open(options: &Options) -> Result<Runtime> {
     let core = Core {
         room,
         spill,
+        exhausted: None,
         command: None,
         device: Some(device),
         gpu,
@@ -161,7 +163,7 @@ pub fn open(options: &Options) -> Result<Runtime> {
         budget: policy,
         options: options.clone(),
         last_idle: now,
-        next_gpu: now,
+        throttle: Default::default(),
         last_launch: now,
         scheduler: Scheduler::default(),
     };
@@ -183,7 +185,7 @@ impl Runtime {
         let req = Request::new(job, c.descriptor.shape, c.counters.context as usize)?;
         let place = c
             .pending
-            .partition_point(|r| r.job.priority <= req.job.priority);
+            .partition_point(|r| r.priority.tier <= req.priority.tier);
         c.pending.insert(place, req);
         c.counters.submitted += 1;
         Ok(())
@@ -192,6 +194,9 @@ impl Runtime {
     pub fn tick(&mut self) -> Result<f64> {
         let c = self.core()?;
         let delay = c.tick()?;
+        if c.cache.disk.as_ref().is_some_and(disk::Disk::persistent) && !c.claims_waiting() {
+            c.cache.persist_ready();
+        }
         Ok(if c.cache.pump(false)? {
             delay
         } else {
@@ -247,7 +252,11 @@ impl Runtime {
     pub fn close(&mut self, purge: bool) -> Result<()> {
         if let Some(mut c) = self.0.take() {
             c.command.take();
-            c.cache.pump(true)?;
+            if purge {
+                c.cache.pump(true)?;
+            } else {
+                c.cache.finish()?;
+            }
             if let Some(d) = &mut c.cache.disk {
                 if purge {
                     d.purge()?;
@@ -281,11 +290,27 @@ impl Core {
         }
         self.events.push(done);
     }
+    fn resource_progress(&mut self) {
+        for r in self
+            .pending
+            .iter_mut()
+            .chain(self.active.iter_mut().map(|l| &mut l.req))
+        {
+            r.resources.clear();
+        }
+    }
+    fn claims_waiting(&self) -> bool {
+        self.exhausted.is_some()
+            || self.pending.iter().any(|r| r.resources.pending())
+            || self.active.iter().any(|l| l.req.resources.pending())
+    }
     fn reap(&mut self) {
+        let now = Instant::now();
+        let initial = self.active.len();
         let mut i = 0;
         while i < self.active.len() {
             let lane = &self.active[i];
-            let expired = lane.req.expired();
+            let expired = lane.req.expired() || lane.req.resources.expired(now);
             let reason = lane.req.cancelled.or(lane.finished);
             if !expired && reason.is_none() && lane.error.is_none() {
                 i += 1;
@@ -293,7 +318,16 @@ impl Core {
             }
             let mut lane = self.active.remove(i);
             if expired {
-                self.failed(lane.job().id, "request deadline exceeded".into(), true);
+                self.failed(
+                    lane.job().id,
+                    if lane.req.resources.expired(now) {
+                        "request deadline exceeded waiting for KV memory"
+                    } else {
+                        "request deadline exceeded"
+                    }
+                    .into(),
+                    true,
+                );
             } else if let Some(message) = lane.error.take() {
                 self.failed(lane.job().id, message, false);
             } else {
@@ -309,27 +343,37 @@ impl Core {
             self.spare.push(lane.state);
             self.last_idle = Instant::now();
         }
+        if self.active.len() < initial {
+            self.resource_progress();
+        }
         let mut i = 0;
         while i < self.pending.len() {
-            if self.pending[i].expired() {
+            if self.pending[i].expired() || self.pending[i].resources.expired(now) {
                 let req = self.pending.remove(i).unwrap();
-                self.failed(req.job.id, "request deadline exceeded".into(), true);
+                self.failed(
+                    req.job.id,
+                    if req.resources.expired(now) {
+                        "request deadline exceeded waiting for KV memory"
+                    } else {
+                        "request deadline exceeded"
+                    }
+                    .into(),
+                    true,
+                );
             } else if let Some(reason) = self.pending[i].cancelled {
                 let req = self.pending.remove(i).unwrap();
-                self.finished(Signal {
-                    reason,
-                    ..req.signal(SignalKind::Done)
-                });
+                self.finished(req.cancelled_signal(reason));
             } else {
                 i += 1;
             }
         }
     }
 
-    /// Release graph weights and workspaces without dropping the queue,
-    /// pipeline cache, sealed prefix marks or accumulated usage counters.
+    /// Release weights, scratch buffers and idle KV. Persistent records
+    /// and usage counters survive until the graph is closed.
     fn release(&mut self) {
         self.spare.clear();
+        self.cache.trim(0);
         if let Some(device) = self.device.take() {
             device.totals(&mut self.counters);
         }
@@ -354,6 +398,82 @@ impl Core {
         Ok(())
     }
 
+    // A lane index is also used in outstanding commands. Release it only
+    // between commands and once all outstanding grammar masks have arrived.
+    fn suspend(&mut self, at: usize, leader: u64) {
+        debug_assert!(self.command.is_none());
+        let (req, state) = self.active.remove(at).suspend(leader);
+        self.spare.push(state);
+        let place = self
+            .pending
+            .partition_point(|r| (r.priority.tier, r.enqueued) < (req.priority.tier, req.enqueued));
+        self.pending.insert(place, req);
+        self.counters.suspensions += 1;
+        self.resource_progress();
+    }
+
+    fn yield_for_memory(&mut self) -> bool {
+        if self.active.len() < 2 {
+            return false;
+        }
+        let Some((at, _)) = self
+            .active
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.ready())
+            .max_by_key(|(_, l)| (l.req.priority.tier, l.req.enqueued))
+        else {
+            return false;
+        };
+        let leader = self
+            .active
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != at)
+            .map(|(_, l)| l)
+            .min_by_key(|l| (l.req.priority.tier, l.req.enqueued))
+            .unwrap()
+            .job()
+            .id;
+        self.suspend(at, leader);
+        true
+    }
+
+    fn projection(&self, next: Option<&Request>) -> Option<[bool; MAX_LANES]> {
+        let g = self.device.as_ref().unwrap().geom;
+        let live = self.active.iter().map(|l| (&l.req, l.spill));
+        let claims = live.chain(next.map(|r| (r, false))).map(|(r, spilled)| {
+            (
+                r.input,
+                r.job.prompt.len(),
+                r.job.max_tokens,
+                spilled || (self.spill && self.options.spill),
+            )
+        });
+        self.room.place(
+            capacity::Footprint::new(g, false),
+            self.spill.then(|| capacity::Footprint::new(g, true)),
+            claims,
+        )
+    }
+
+    // A long answer may outgrow its initial projection even if no other
+    // requests arrive. Change placement before the next allocation fails.
+    fn reprice(&mut self) -> bool {
+        if !self.spill || !self.active.iter().any(|l| !l.spill) {
+            return false;
+        }
+        let Some(plan) = self.projection(None) else {
+            return false;
+        };
+        let mut changed = false;
+        for (lane, cold) in self.active.iter_mut().zip(plan) {
+            changed |= lane.spill != cold;
+            lane.spill = cold;
+        }
+        changed
+    }
+
     fn admit(&mut self) -> Result<()> {
         if !self.pending.is_empty() && self.device.is_none() {
             if let Err(e) = self.resume() {
@@ -363,33 +483,67 @@ impl Core {
                 return Ok(());
             }
         }
-        if self.pending.is_empty() || self.active.len() >= self.options.lanes as usize {
+        if self.pending.is_empty() {
             return Ok(());
         }
         if self.active.is_empty() {
             self.budget.begin_group();
         }
         let g = self.device.as_ref().unwrap().geom;
-        let sizes = capacity::Footprint::new(g, self.spill);
-        let need = |r: &Request, pos| sizes.admission(r.input, pos, r.job.max_tokens);
-        let mut room = self.room;
-        for l in &self.active {
-            if !room.reserve(need(&l.req, l.pos)) {
-                return Ok(());
+        let now = Instant::now();
+        while !self.pending.is_empty() {
+            let full = self.active.len() >= self.options.lanes as usize;
+            if full
+                && !self
+                    .active
+                    .iter()
+                    .any(|l| l.req.priority.tier > self.pending[0].priority.tier)
+            {
+                break;
             }
-        }
-        while self.active.len() < self.options.lanes as usize {
-            let Some(at) = self
-                .pending
-                .iter_mut()
-                .position(|r| !self.cache.defer(r, &mut self.active))
-            else {
+            let Some(at) = self.pending.iter_mut().position(|r| {
+                if !r.resources.ready(now) {
+                    return false;
+                }
+                if r.blocked_by
+                    .is_some_and(|id| self.active.iter().any(|l| l.job().id == id))
+                {
+                    return false;
+                }
+                !self.cache.defer(r, &mut self.active)
+            }) else {
                 break;
             };
-            if !room.reserve(need(&self.pending[at], 0)) && !self.active.is_empty() {
-                break;
+            let candidate = &self.pending[at];
+            let projection = if full {
+                None
+            } else {
+                self.projection(Some(candidate))
+            };
+            if projection.is_none() && !self.active.is_empty() {
+                let Some((victim, _)) = self
+                    .active
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| l.ready() && l.req.priority.tier > candidate.priority.tier)
+                    .max_by_key(|(_, l)| (l.req.priority.tier, l.req.enqueued))
+                else {
+                    if full {
+                        break;
+                    }
+                    self.pending[at].resources.refused(now);
+                    continue;
+                };
+                self.suspend(victim, candidate.job.id);
+                continue;
             }
-            let req = self.pending.remove(at).unwrap();
+            let spill = projection.map_or(self.spill, |plan| {
+                for (l, cold) in self.active.iter_mut().zip(plan) {
+                    l.spill = cold;
+                }
+                plan[self.active.len()]
+            });
+            let mut req = self.pending.remove(at).unwrap();
             let gpu = &self.gpu;
             let context = self.counters.context as usize;
             let reused = !self.spare.is_empty();
@@ -400,14 +554,7 @@ impl Core {
                     .cache
                     .reserve(gpu, g.lane_bytes() + 3 * (context / PAGE + 1) * 8 + 65536)
                 {
-                    if self.active.is_empty() {
-                        self.failed(
-                            req.job.id,
-                            "not enough memory for a state lane".into(),
-                            false,
-                        );
-                        continue;
-                    }
+                    req.resources.refused(now);
                     self.pending.insert(at, req);
                     break;
                 }
@@ -422,8 +569,11 @@ impl Core {
                 self.counters.hits += 1;
                 self.counters.reused += pos as u64;
             }
+            req.resources.clear();
+            let resuming = req.resuming();
             let mut lane = Lane::new(req, state, pos);
-            if !lane.job().images.is_empty() {
+            lane.spill |= spill;
+            if !resuming && !lane.job().images.is_empty() {
                 match self
                     .device
                     .as_ref()
@@ -441,13 +591,17 @@ impl Core {
                 }
                 lane.req.job.pixels = Vec::new();
             }
-            self.events.push(Signal {
-                count: pos as u32,
-                disk: disk as u32,
-                ..lane.req.signal(SignalKind::Start)
-            });
-            if lane.job().constrained {
-                self.events.push(lane.ask(vec![], vec![]));
+            if resuming {
+                self.counters.resumptions += 1;
+            } else {
+                self.events.push(Signal {
+                    count: pos as u32,
+                    disk: disk as u32,
+                    ..lane.req.signal(SignalKind::Start)
+                });
+                if lane.job().constrained {
+                    self.events.push(lane.ask(vec![], vec![]));
+                }
             }
             self.active.push(lane);
         }
@@ -460,9 +614,9 @@ impl Core {
     fn runnable(&self) -> [bool; MAX_LANES] {
         let mut ready = [false; MAX_LANES];
         let mut room = self.room;
-        let sizes = capacity::Footprint::new(self.device.as_ref().unwrap().geom, self.spill);
         for lane in &self.active {
-            if !room.reserve(sizes.pages(lane.pos.max(lane.req.input))) {
+            let sizes = capacity::Footprint::new(lane.state.geom, lane.spill);
+            if !room.reserve(sizes.pages(lane.pos.max(lane.prefill_end))) {
                 // A single request is already checked against the model plan.
                 // Its physical allocations are checked by reserve().
                 room = capacity::Room { memory: 0, disk: 0 };
@@ -470,6 +624,7 @@ impl Core {
             }
         }
         for (i, lane) in self.active.iter().enumerate() {
+            let sizes = capacity::Footprint::new(lane.state.geom, lane.spill);
             ready[i] = lane.ready()
                 && (self.active.len() == 1
                     || !lane.decoding()
@@ -483,7 +638,7 @@ impl Core {
         lane.state.expire(lane.pos);
         let bytes = lane.growth(n);
         let gpu = &self.gpu;
-        if self.spill {
+        if lane.spill {
             if let Err(e) = self.cache.evict_history(gpu, &mut lane.state, lane.pos) {
                 lane.error = Some(format!("{e:#}"));
                 return Ok(false);
@@ -500,12 +655,15 @@ impl Core {
                 self.cache.pump(true)?;
             }
             if !self.cache.reserve(gpu, bytes) {
-                self.active[i].error = Some("KV cache exhausted the Metal memory budget".into());
+                // The caller may already have packed other lanes. Defer
+                // removal until the next command boundary.
+                self.exhausted = Some(self.active[i].job().id);
                 return Ok(false);
             }
         }
         let lane = &mut self.active[i];
         lane.state.reserve(gpu, lane.pos, n)?;
+        lane.req.resources.clear();
         Ok(true)
     }
 
@@ -583,13 +741,27 @@ impl Core {
             if lane.marks.front().is_some_and(|&m| m <= lane.pos) {
                 lane.marks.pop_front();
             }
-            if lane.job().progress {
+            let prior = lane.pos - chunk.rows;
+            let replayed = if lane.replaying {
+                chunk.rows
+            } else {
+                lane.progress.min(lane.pos).saturating_sub(prior)
+            };
+            self.counters.replayed_tokens += replayed as u64;
+            if lane.job().progress && !lane.replaying && lane.pos > lane.progress {
                 self.events.push(Signal {
                     count: lane.pos as u32,
                     ..lane.req.signal(SignalKind::Progress)
                 });
             }
+            lane.progress = lane.progress.max(lane.pos);
             if lane.decoding() {
+                if lane.replaying {
+                    // Last selected token remains the anchor. Sampling it
+                    // again would duplicate output and advance the matcher.
+                    lane.replaying = false;
+                    continue;
+                }
                 lane.dedup += self.cache.publish_tail(&lane.req, &mut lane.state);
                 let token = self
                     .device
@@ -615,7 +787,9 @@ impl Core {
             .iter()
             .map(|&i| self.budget.chain(&self.active[i]))
             .collect::<Vec<_>>();
-        let (n, bound, floor) = self.budget.choose(&self.active, &ids, &chains);
+        let (n, bound, floor) =
+            self.budget
+                .choose(&self.active, &ids, &chains, self.scheduler.cycle_bound_ms());
         for &i in &ids {
             if !self.reserve(i, bound)? {
                 return Ok(());
@@ -782,6 +956,40 @@ impl Core {
         Ok(())
     }
 
+    fn account_priority(&mut self, served: &[bool; MAX_LANES], now: Instant) {
+        let Some(tier) = self
+            .active
+            .iter()
+            .enumerate()
+            .find(|(i, _)| served[*i])
+            .map(|(_, l)| l.req.priority.tier)
+        else {
+            return;
+        };
+        let wait = |req: &mut Request| {
+            req.priority.account(
+                tier,
+                now.saturating_duration_since(self.last_launch.max(req.enqueued)),
+            )
+        };
+        let mut reorder = false;
+        for r in &mut self.pending {
+            reorder |= wait(r);
+        }
+        if reorder {
+            self.pending
+                .make_contiguous()
+                .sort_by_key(|r| (r.priority.tier, r.enqueued));
+        }
+        for (i, l) in self.active.iter_mut().enumerate() {
+            if !served[i] {
+                wait(&mut l.req);
+            } else if !l.replaying {
+                l.req.priority = scheduler::Priority::new(l.job().priority);
+            }
+        }
+    }
+
     fn tick(&mut self) -> Result<f64> {
         if let Some(cmd) = &self.command {
             match cmd {
@@ -800,29 +1008,53 @@ impl Core {
                     }
                 }
             }
+            let mut served = [false; MAX_LANES];
             match self.command.take().unwrap() {
-                Command::Prompt(_, chunks) => self.complete_prompt(chunks)?,
+                Command::Prompt(_, chunks) => {
+                    for chunk in &chunks {
+                        served[chunk.id] = true;
+                    }
+                    self.account_priority(&served, Instant::now());
+                    self.complete_prompt(chunks)?;
+                }
                 Command::Draft(_, step) => self.drafted(step)?,
                 Command::Wait(step) => self.verify(step)?,
-                Command::Verify(_, step) => self.complete_step(step)?,
+                Command::Verify(_, step) => {
+                    for &i in &step.ids {
+                        served[i] = true;
+                    }
+                    self.account_priority(&served, Instant::now());
+                    self.complete_step(step)?;
+                }
             }
             if self.command.is_some() {
                 return Ok(if self.events.is_empty() { 100. } else { 0. });
             }
             let elapsed = self.last_launch.elapsed();
             self.scheduler.completed(elapsed, self.options.decode_share);
-            let duration = elapsed.as_secs_f64();
-            if self.options.gpu_share < 100 {
-                self.next_gpu = Instant::now()
-                    + Duration::from_secs_f64(
-                        duration * (100. / self.options.gpu_share as f64 - 1.),
-                    );
-            }
+            self.throttle
+                .charge(Instant::now(), elapsed, self.options.gpu_share);
         }
         self.reap();
+        if let Some(id) = self.exhausted.take() {
+            if let Some(i) = self.active.iter().position(|l| l.job().id == id) {
+                if self.spill && !self.active[i].spill {
+                    self.active[i].spill = true;
+                } else if self.active.len() > 1 {
+                    self.yield_for_memory();
+                } else {
+                    self.active[i].req.resources.refused(Instant::now());
+                }
+            }
+        }
         if self.control.elapsed() >= Duration::from_millis(500) {
             self.control = Instant::now();
+            self.reprice();
             let pressure = self.gpu.pressure();
+            if !self.claims_waiting() {
+                self.cache
+                    .write_ahead(&self.gpu, &self.active, pressure != Pressure::Normal);
+            }
             if pressure != Pressure::Normal {
                 if let Some(device) = &mut self.device {
                     device.residency.take();
@@ -855,10 +1087,15 @@ impl Core {
             return Ok(0.);
         }
         if self.active.is_empty() {
+            self.throttle.flush(Instant::now());
+            if !self.pending.is_empty() {
+                return Ok(100.);
+            }
             if self.device.is_some() {
                 let remaining =
                     self.options.idle_release_secs - self.last_idle.elapsed().as_secs_f64();
                 if remaining <= 0. {
+                    self.cache.finish()?;
                     self.release();
                 } else {
                     return Ok((remaining * 1e3).min(500.));
@@ -866,24 +1103,18 @@ impl Core {
             }
             return Ok(500.);
         }
-        if self.next_gpu > Instant::now() {
-            return Ok(self
-                .next_gpu
-                .saturating_duration_since(Instant::now())
-                .as_secs_f64()
-                * 1e3);
-        }
         let now = Instant::now();
+        if let Some(delay) = self.throttle.delay(now) {
+            return Ok(delay);
+        }
+        if self.active.len() == 1 && !self.active[0].req.resources.ready(now) {
+            return Ok(100.);
+        }
         let runnable = self.runnable();
         if !runnable.contains(&true) && self.active.iter().all(Lane::ready) {
-            // Every decoder is at the physical context limit. Release one
-            // lane with a length finish rather than deadlocking the batch.
-            let lane = self
-                .active
-                .iter_mut()
-                .max_by_key(|l| l.job().priority)
-                .unwrap();
-            lane.finished = Some(1);
+            if !self.reprice() {
+                self.yield_for_memory();
+            }
             return Ok(0.);
         }
         let ready = self
@@ -893,9 +1124,9 @@ impl Core {
             .filter(|(id, _)| runnable[*id])
             .map(|(id, l)| Ready {
                 id,
-                priority: l.job().priority,
+                priority: l.req.priority.tier,
                 waiting: now.duration_since(l.req.enqueued),
-                left: l.req.input.saturating_sub(l.pos),
+                left: l.prefill_end.saturating_sub(l.pos),
             });
         self.last_launch = now;
         match self.scheduler.plan(ready, self.options.long_share) {

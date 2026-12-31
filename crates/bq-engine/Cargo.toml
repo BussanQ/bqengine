@@ -18,10 +18,10 @@ bq-formats.workspace = true
 bq-cache.workspace = true
 tokio.workspace = true
 sha2.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 bq-metal.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 tempfile.workspace = true

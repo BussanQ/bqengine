@@ -1,6 +1,6 @@
-# BQEngine 1.0 开发版接入指南
+# BQEngine 1.0.1 接入指南
 
-开发版交付 Rust 推理库和本地 CLI。[Rust 迁移与同机对照](rust-port-v1.md)记录计算图移植范围、正确性检查和推理指标。Rust 库在进程内运行。CLI 的 `serve` 子命令提供 HTTP 和 SSE。调用方提供会话历史、身份隔离、媒体字节和工具实现。
+BQEngine 提供 Rust 推理库和本地 CLI。[Rust 迁移与同机对照](rust-port-v1.md)记录计算图移植范围、正确性检查和推理指标。Rust 库在进程内运行。CLI 的 `serve` 子命令提供 HTTP 和 SSE。调用方提供会话历史、身份隔离、媒体字节和工具实现。
 
 **验证范围**　已检查构建、接口、调度、模型元数据与媒体处理，并用本机 [Qwen4-35B-A3B XL](qwen4-v1.md) 和 [Inkling-2-Mini IQ1_S](inkling-v1.md) 分别搭配对应的 DFlash2 完成单请求和四路并发对照。文中模型能力表示已编译的实现范围。其他权重、视觉输出、速度和质量的验收进度见[任务清单](task.md)。
 
@@ -113,6 +113,23 @@ curl -N "$BASE/v1/messages" -H 'Content-Type: application/json' \
 - 思考和正文共用输出预算。若 Chat 返回 `finish_reason: "length"` 且 `content` 为空，请检查 `usage.completion_tokens_details.reasoning_tokens`。可提高输出上限，或在 Qwen4 请求中传入 `"enable_thinking": false` 直接生成正文。流式与非流式请求使用相同的预算。
 - 服务不存储会话，需随请求提供历史。工具由调用方执行，媒体需内嵌。其他支持范围见[协议与约束](#协议与约束)。
 
+### 采样与思考
+
+`serve` 和 `request` 使用实际加载的模型家族选择默认值。请求中给出的字段优先，其次是可重复的 `--sampling-default NAME=VALUE`，例如 `--sampling-default temperature=0`。省略 `seed` 或传 `-1` 时每个请求独立生成 64 位种子，`0` 是有效的固定种子。非零温度下限为 0.01，温度 0 表示贪心，`top_k` 为 0 或 -1 时关闭该过滤。
+
+| 模型 | temperature | top_p | top_k | min_p |
+|---|---:|---:|---:|---:|
+| Inkling-2-Mini | 1 | 1 | 0 | 0 |
+| Qwen4、其他 Qwen 和 Flint | 1 | 0.95 | 20 | 0 |
+| Qwen3.5-122B-A10B | 0.6 | 0.95 | 20 | 0 |
+| Muse | 1 | 0.95 | 64 | 0 |
+| NemoChonk | 1 | 1 | 0 | 0.005 |
+
+- `--default-reasoning-effort` 在 Chat 和 Responses 省略思考等级时生效。`--reasoning-effort` 覆盖三种协议的请求值。两者互斥。Messages 默认关闭思考，`thinking.type` 为 `enabled` 时要求 `budget_tokens` 至少 1024，`adaptive` 默认用 high。`display` 为 `omitted` 或 `updates` 时隐藏思考文本，保留用量。
+- `--thinking-token-budget N` 设置默认思考上限。请求内 `thinking_token_budget` 可覆盖它，-1 取消上限。Inkling 会自行开启思考，`enable_thinking: false` 传给模板的思考等级为 0，如需阻止它开始思考可设 `thinking_token_budget: 0`。达到上限时可用 `--thinking-end-text` 指定最多 64 个 token 的结束文本，末尾的 `</think>` 代表本模型的结束标记。
+- `--strict-thinking` 默认 off，单独传入等于 on。它在模板已打开思考段的请求中屏蔽提前结束整轮的停止 token。auto 仅对提供可调用工具的请求生效。语法受限时由语法控制结束位置。输出上限仍然有效。
+- `--chat-template-file PATH` 可覆盖对话模板。分词器若提供命名模板，声明工具时使用 `tool_use`，其他请求使用 `default`。自定义文件覆盖这两种模板。请求可以通过 `chat_template_kwargs` 传入模板选项。是否保留历史思考由模型模板根据 `preserve_thinking` 决定，框架在渲染前保留历史消息。Messages 支持 `context_management.edits` 的 `clear_thinking_20251015` 与 `keep: "all"`。
+
 可在空闲的本机服务上运行 `python3 benchmarks/check_serve.py --port 8080`，验证三种协议的 JSON 和 SSE、并发请求、错误响应与断流取消。在有足够空间同时容纳各路短提示的配置上，加 `--check-lanes` 可验证省略输出上限时各路均能同时进入推理。
 
 ## Rust 接入
@@ -149,7 +166,7 @@ fn answer(model: &str, draft: &str) -> Result<Response> {
 }
 ```
 
-- `Request::prompt` 走普通文本补全。`Request::tokens` 接受原始 ID。`Request::chat` 支持多轮消息、工具历史和 `Part::Media`。对话可传 `reasoning_effort` 和 `thinking_budget`。采样参数包含温度、top-p、top-k、min-p、三种惩罚和种子，默认贪心。
+- `Request::prompt` 走普通文本补全。`Request::tokens` 接受原始 ID。`Request::chat` 支持多轮消息、工具历史和 `Part::Media`。对话可传 `reasoning_effort` 和 `thinking_budget`。采样参数包含温度、top-p、top-k、min-p、三种惩罚和种子。直接构造 Rust `Request` 时仍默认贪心，需使用模型采样参数时可选 `Sampling::for_family(family)` 并设置种子。
 - `Engine::clone` 共享同一模型线程。`stream` 返回可迭代的 `Stream`，异步宿主可在 Tokio 运行时调用 `open_async`、`stream_async`、`recv().await` 和 `generate_async`。同一实例可并发提交多个流。
 - `Event::Delta` 里的 ID 均已确认。完整 UTF-8 字符和潜在停止词会延后输出。思考和正文分字段，停止符可能占用 ID 和计数。草稿中被拒绝的行不会进入结果。
 - `stream.cancellation()` 返回可跨线程使用的取消句柄。可直接调用 `stream.cancel()`，或丢弃流终止请求。慢消费者填满有界通道时只取消该请求，调用方读取已排队的结果后获得错误。设置 `Request::timeout` 可限制请求耗时。
@@ -157,7 +174,7 @@ fn answer(model: &str, draft: &str) -> Result<Response> {
 
 ## 协议与约束
 
-`bq_api::Call::parse` 解析 `Protocol::Chat`、`Responses` 或 `Messages`，由宿主把 `call.request` 交给目标引擎。`call.response` 编码整条回复，`call.encoder(model).push(&event)` 将引擎事件转换成零到多个协议对象。每个请求要持有自己的编码器。HTTP、SSE 边界和结束标记由宿主添加。Responses 历史应作为 `input` 传入，宿主自行解析 `previous_response_id`。媒体通过内嵌 base64 传入，外部路径和 URL 需由宿主先读取。
+`bq_api::Call::parse` 解析 `Protocol::Chat`、`Responses` 或 `Messages`，由宿主把 `call.request` 交给目标引擎。要与服务使用相同的模型默认值，可用 `Call::parse_with(protocol, body, &Defaults::for_family(engine.family()))`。`call.response` 编码整条回复，`call.encoder(model).push(&event)` 将引擎事件转换成零到多个协议对象。每个请求要持有自己的编码器。HTTP、SSE 边界和结束标记由宿主添加。Responses 历史应作为 `input` 传入，宿主自行解析 `previous_response_id`。媒体通过内嵌 base64 传入，外部路径和 URL 需由宿主先读取。
 
 ```json
 {
@@ -189,29 +206,62 @@ fn answer(model: &str, draft: &str) -> Result<Response> {
 
 批次文件为同一协议的请求数组。每个输出行带有输入下标 `index` 和 `event`。流式请求每个协议对象占一行，非流式请求输出整条响应。`--stats` 在标准错误输出用量与引擎统计。
 
-`json_schema` 使用 llguidance 为每条候选路径生成允许的 token 掩码，最终值再经 JSON Schema 校验。只接受本地 JSON 指针引用。工具使用同一约束机制。一次请求可自动选择正文或一个工具，也可禁止、强制或指定工具。需要多步时由宿主把 `ToolCall` 和 `ToolResult` 放回下一轮。只有完整、校验通过的调用才返回工具名和参数，宿主负责权限与执行。协议适配覆盖上述输入、流式、用量与工具字段，不提供厂商的会话存储、签名服务和托管工具。
+### 工具调用
 
-- 工具与独立的 `json_schema` 二选一。设置 `tool_choice=none` 后可以保留历史工具定义。
-- 约束从第一个生成 token 开始，模板会关闭自由思考。显式思考预算、额外停止串和 `ignore_eos` 不能与该模式同时使用。
-- 输出达到长度上限时检查结束原因。未闭合 JSON 只能作为截断文本处理。工具被截断时没有可执行调用。
+`tools` 声明客户端可执行的工具。省略 `tool_choice` 时默认为 `auto`。普通自动模式使用模型自带模板，模型可直接回答、先思考再回答或生成工具调用。引擎不额外插入工具选择提示词。正文、思考和工具参数均可增量输出。Chat 使用 `delta.tool_calls[index].function.arguments`，Responses 使用 `response.function_call_arguments.delta`，Messages 使用 `input_json_delta.partial_json`。按调用下标拼接片段。引擎在完整校验后发出参数对象的最后一个 `}`。Rust 的 `Event::ToolStart` 与 `Event::ToolArguments` 可用于预览，`Collector` 只收集已验证的 `Event::ToolCall`。调用被截断、取消或校验失败时，不应执行预览片段。
+
+| 请求设置 | 行为 |
+|---|---|
+| `tool_choice: "auto"` | 默认允许同一轮返回多个调用，非严格模式不强制工具语法 |
+| `tool_choice: "none"` | 保留工具定义，禁止生成调用 |
+| `tool_choice: "required"` | 至少调用一个工具，Messages 使用 `{"type":"any"}` |
+| 指定工具名称 | 仅允许指定的工具调用一次，其余工具定义保留在模板中 |
+| `parallel_tool_calls: false` | 一轮最多一次调用，Messages 使用 `tool_choice.disable_parallel_tool_use: true` |
+| `strict: true` | 对该工具施加参数约束并校验完整 JSON Schema。Chat 放在 `function` 中，Responses 和 Messages 放在工具对象上 |
+
+Chat 可以在顶层和 `system`、`developer` 消息中声明工具。同一列表内拒绝重名，跨消息重复声明时采用最新定义。Inkling 原生模板可在对话中间声明，Qwen4 统一放在提示头部。渲染保留客户端的字段和顺序。普通消息和工具数据中的控制标记按字面文本编码，模板本身写入的标记仍按控制 token 编码。
+
+`parallel_tool_calls: false` 限制调用次数，`auto` 下允许先输出说明再调用一次。工具名优先精确匹配，大小写不同仅在能唯一匹配时恢复。Inkling 的空调用头可以从 JSON 对象取名。未声明、歧义或调用头与对象名称冲突的工具会被拒绝。Qwen 标签中的同名参数保留首值，按参数声明处理整数、布尔值、枚举、联合类型和本地引用。
+
+例如，下面的 Chat 请求把天气工具提供给模型。是否使用取决于模型的输出。
+
+```json
+{
+  "messages": [{"role":"user","content":"东京现在的天气怎么样？"}],
+  "tools": [{"type":"function","function":{
+    "name":"get_weather","description":"查询城市的实时天气",
+    "parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}
+  }}],
+  "tool_choice":"auto",
+  "stream":true
+}
+```
+
+引擎按模型格式识别调用，包括 Inkling 的 JSON 消息和 Qwen 的 XML 标签。非严格模式检查工具名称和参数对象格式，调用方还需检查参数、权限并执行工具。将助手的调用和带对应调用 ID 的结果放回下一轮。Rust 中构造 `Tool` 时需填写 `strict` 字段，普通自动调用设为 `false`。
+
+### 结构化输出和显式约束
+
+`json_schema` 使用 llguidance 为每条候选路径生成允许的 token 掩码，最终值再经 JSON Schema 校验。仅支持本地 JSON 指针引用。自动工具选择可同时指定正文格式，强制或指定工具时不能同时强制正文格式。引擎不追加 JSON 系统指令，也不改写模型的思考开关或手动补全提示末尾。客户端给出的格式可以传给原生模板，解码时按模型原生格式约束思考段和最终 JSON。思考仍占用输出预算，需要时可设置 `thinking_token_budget`。显式思考预算可与工具语法共用，达到预算后等待语法允许的结束位置。启用语法掩码时不能设置额外停止串或 `ignore_eos`。每个分词器的已编译语法采用 LRU 缓存，最多 32 项，缓存键的源码合计最多 8 MiB。相同语法的并发请求共享一次编译，不同语法可并行编译。每个请求使用独立的匹配器副本。遇到长度上限应检查结束原因，未闭合 JSON 只能作为截断文本处理。
 
 ## 调度与缓存
 
 本节针对 `bqengine serve`、`bqengine request` 和 Rust `Engine`。省略 `--max-context` 或指定 `0` 时按模型原生窗口、Metal 预算和可用的稀疏 KV 存储确定上下文。显式指定的上下文若无法容纳，启动时会报错。Rust 请求的 `max_tokens` 默认值为 `u32::MAX`，提交时缩小到剩余空间。单流基准命令 `run` 保留原配置。
 
-`lanes` 最大为 64，默认 4。Rust 侧控制入队、输入预算、超时和回压。内置批处理器在共享权重上交替规划预填充与解码，按命令切分长提示，支持等待、挂起和恢复。可设置前台、普通或后台优先级。内存压力控制在 GPU 命令间隙回收空闲空间。
+`lanes` 最大为 64，默认 4。Rust 侧控制入队、输入预算、超时和回压。内置批处理器在共享权重上交替规划预填充与解码，按命令切分长提示，支持等待、挂起和恢复。可设置前台、普通或后台优先级。调度器选择最高可运行优先级。同一请求被更高优先级工作压制的时间累计达到 10 秒后临时提升一级，获得一次有效调度后回到原优先级。`--gpu-share` 低于 100 时将短暂停累计到 50 毫秒再休眠。内存申请失败后间隔 100 毫秒重试，无资源进展超过 30 秒按超时处理。仅因通道已满而等待的时间不计入资源超时。空闲释放权重时同时释放设备端 KV 和工作区。
 
-接收请求时，调度器为提示和接下来最多 512 个输出 token 计算 KV 空间，实际存储按 32 个 token 一页增长。512 只用于并发调度。解码时会检查下一步的内存和磁盘需求，保护其他提示尚未写入的部分。容量紧张时等待其他请求释放页面。若所有活跃请求都无法扩展，调度器以长度限制结束一条低优先级请求，同优先级先结束后加入的请求。
+调度器按提示和已生成部分估算 KV 空间，并滚动预留接下来最多 4096 个输出 token。实际存储按 32 个 token 一页增长。支持稀疏 KV 的设备配置会优先让短请求驻留内存，容量不足时优先转移可释放空间较多的历史页。前台请求缺少通道或多路解码都无法扩展时，调度器可在 GPU 命令之间暂停低优先级请求，同优先级先暂停后加入者。恢复时从可用前缀重建 KV，保留已选 token、采样惩罚和语法状态，已发出的 token 不会重复发送。`/health` 的 `suspensions`、`resumptions` 和 `replayed_tokens` 记录暂停次数、恢复次数和重放量。
 
 `--max-memory-mib` 设置设备安全预算以内的上限。PLE 和专家缓存用 `--ple-mib`、`--expert-mib` 配置，省略时自动选择。Qwen4 的自动 PLE 最多缓存 128K 个 token 对应的行数，内存较少时缩小。自动配置下，专家缓存为前 64K 上下文优先留出空间，同时保证最小专家工作区。默认 KV 是 INT8，还可选 BF16，Qwen4 可用 NVFP4，Muse 可用分组 Q4。草稿验证行数可选 `auto` 或 `all`。
 
-默认使用临时 SSD 缓存，正常关闭后清理。自动配额为本地卷可用空间减去安全预留后的四分之一，最大 32 GiB。预留量为卷容量的 5%，最多 10 GiB。配额按需使用，无法确认本地卷可用空间时关闭自动磁盘缓存。长提示默认每 8192 个 token 设置中间检查点，同时保留系统前缀和提示末尾的可复用位置。
+CPU 侧缓存完整消息边界之前的分词结果，起始门槛为 4096 字节。每个分词器最多保留 `4 × lanes` 条前缀，另有最多 32 MiB 的 Qwen 和 Inkling 历史生成 token 缓存。按会话前缀和 `cache_salt` 隔离。已确认的助手消息按工具调用切分，Inkling 原生调用允许 JSON 键顺序和空格变化。该缓存只在进程内复用，取消、截断和有媒体输入的请求不写入历史生成缓存。`/health` 与 `--stats` 的 `tokenizer_prefix_tokens` 和 `reused_turn_tokens` 分别记录两类复用量，独立于设备端的 `cached_tokens`。
+
+默认使用临时 SSD 缓存，正常关闭后清理。长度达到 2048 个 token 的临时前缀进入待写队列。引擎会合并相邻检查点并等待至少 10 秒，等请求不再使用且内存紧张时按需写入。持久模式保留系统前缀，其他检查点按已保存的共享前缀计算增量，新增达到 2048 个 token 后写盘，正常关闭时再保存仍在内存里的短扩展。内存申请等待期间暂停发起新的可选写入。增量记录保存新的 KV 页、模型状态和父记录引用。回收时先淘汰不再有依赖的记录。缺少父记录时放弃相应缓存，重新计算。活跃请求必须转移的稀疏 KV 历史页独立处理。自动配额为本地卷可用空间减去安全预留后的四分之一，最大 32 GiB。预留量为卷容量的 5%，最多 10 GiB。配额按需使用，无法确认本地卷可用空间时关闭自动磁盘缓存。长提示默认每 8192 个 token 设置中间检查点，同时保留系统前缀和提示末尾的可复用位置。
 
 `--ssd-mib 0` 关闭 SSD，正数指定固定上限。Rust 配置使用 `AUTO_DISK_BYTES`、0 或指定的字节数。`--ssd-writes-mib-per-day` 默认为 0，不限制每日写入量。指定 `--cache-dir` 后跨进程持久化。引擎使用该目录下的 `bq-v1/`，私有密钥为 `slots.key`。模型文件身份、量化、上下文和适配器影响缓存命名空间。共享实例的宿主应为每个租户设置独立的 `cache_salt`。缓存写入受配额、卷空间和可选的每日写入预算约束。用量统计中的 Metal 缓冲区字节不等于进程总内存。
 
 扩展计算图的 Rust 实现使用 `.bqkv2` 加密缓存。已有的旧版槽文件保留在磁盘上，首次运行 Rust 版时需要重新计算前缀。直接 GGUF 单流路径的缓存格式保持不变。
 
-`--verify-rows auto` 会测量不同批宽和行数的开销，并在 macOS 用户缓存目录的 `bqengine-timing` 下保存行数与耗时。启动时会复核这些值，遇到异常计时会补测。记录中不含请求文本、token 或模型权重。单路贪心解码在预计速度接近时优先用满 8 行。动态选行会影响数值计算顺序，同一个种子也可能产生不同结果。复核确认序列时可先使用 `--verify-rows all`。
+`--verify-rows auto` 会测量不同批宽和行数的开销，并在 macOS 用户缓存目录的 `bqengine-timing` 下保存行数与耗时。启动时会复核这些值，遇到异常计时会补测。记录中不含请求文本、token 或模型权重。常驻模型按预计接受 token 数与验证耗时之比选择行数，计入历史读取成本。有提示在等待时，选择额外验证行会考虑 500 ms 的单轮耗时目标。动态选行会影响数值计算顺序，同一个种子也可能产生不同结果。复核确认序列时可先使用 `--verify-rows all`。
 
 ## 复核无模型路径
 
